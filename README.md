@@ -38,8 +38,26 @@ Tests on simulated spectra always run. The regression tests on real data (In-115
 the environment variable CRIS_TEST_DATA points to a folder holding scan_3596/ and 3596.csv; the data is not stored
 in this public repository.
 
-Binning: transition and TOF gate
---------------------------------
+Binning: experiment configs, noise cut and TOF gate
+---------------------------------------------------
+
+Experiment constants live in small TOML files in configs/ (transition wavenumber, harmonic, wavemeter channel,
+ISCOOL divider, CEC calibration, noise cut, bin size, TOF gate). Use "Load config..." in the Binning tab to fill the
+fields, and "Save config..." to store your own. configs/Sb_217nm.toml holds the values that were hard-coded up to
+version 3.0; configs/In_246p8nm.toml is the In 246.8 nm line.
+
+Noise cut (the noise channel is used as a veto, window set in μs):
+- Veto coincident count (default): removes only a signal count that falls within the window of a noise count in the
+  same bunch. The bunch still counts towards the number of bunches.
+- Drop whole bunch: removes every bunch that has a coincident signal count.
+- Legacy (v3.0): exactly what version 3.0 did. It drops any bunch that holds both a signal and a noise count, even
+  when they do not coincide. Use it to reproduce older results.
+
+Combining scans: bunch numbers are made unique per scan, and scans with a different transition, harmonic,
+wavemeter channel or bin size cannot be combined.
+
+Exporting writes the binned CSV and a .settings.json file next to it with every setting used, the TOF gate of each
+scan, and the counts and bunches, so a spectrum can always be reproduced.
 
 Enter the transition wavenumber (cm⁻¹) in the Binning tab; it is no longer fixed to the Sb line.
 "Auto TOF gate" (on by default) gates on the main TOF peak, between the points where counts drop below 5% of
