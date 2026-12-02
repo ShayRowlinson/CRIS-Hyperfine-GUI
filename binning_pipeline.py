@@ -1,0 +1,206 @@
+# -*- coding: utf-8 -*-
+"""
+binning_pipeline.py
+
+GUI-independent binning pipeline: raw CRIS scan folder(s) -> binned spectrum.
+
+The Binning tab and the tests both call these functions. Nothing here imports tkinter.
+Experiment constants (transition, harmonic, calibrations, noise cut) live in a
+small TOML config file instead of being hard-coded; see `configs/`.
+"""
+
+import datetime
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass, field, fields
+
+import numpy as np
+import pandas as pd
+
+from Dopplershift_analysis import Dopplershift_data
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover
+    import tomli as tomllib
+
+PIPELINE_VERSION = "3.1-dev"
+# Bunch numbers of scan k are shifted by k * BUNCH_OFFSET when scans are combined,
+# so bunches from different scans can never be counted as one.
+BUNCH_OFFSET = 10**12
+NOISE_MODES = ("veto", "bunch", "legacy")
+
+
+@dataclass
+class ExperimentConfig:
+    """Constants that belong to an experiment (element, transition, setup), not to one scan."""
+    name: str = "Sb 217.6 nm"
+    transition_wavenumber: float = 45945.340   # cm^-1, in the atom frame
+    harmonic: int = 4                          # frequency multiplier from wavemeter to laser
+    wavenumber_channel: str = "wavenumber_1"
+    iscool_multiplier: float = 10001.645       # ISCOOL voltage divider factor
+    cec_calibration: float = 1.005030          # CEC voltmeter calibration factor
+    noise_threshold: float = 0.15              # us, signal/noise coincidence window
+    noise_mode: str = "veto"                   # 'veto', 'bunch' or 'legacy'
+    bin_size_MHz: float = 30.0
+    tof_auto: bool = True
+    tof_lower: float = 0.0                     # us, used when tof_auto is False
+    tof_upper: float = 30.0
+
+    def validate(self):
+        if self.noise_mode not in NOISE_MODES:
+            raise ValueError(f"noise_mode must be one of {NOISE_MODES}, not '{self.noise_mode}'")
+        if self.harmonic < 1:
+            raise ValueError("harmonic must be 1 or more")
+        if self.bin_size_MHz <= 0:
+            raise ValueError("bin size must be positive")
+        if not self.tof_auto and self.tof_upper <= self.tof_lower:
+            raise ValueError("TOF gate upper edge must be above the lower edge")
+        return self
+
+
+def load_config(path):
+    """Read an ExperimentConfig from a TOML file. Unknown keys are an error, missing keys use defaults."""
+    with open(path, "rb") as fh:
+        raw = tomllib.load(fh)
+    known = {f.name for f in fields(ExperimentConfig)}
+    unknown = set(raw) - known
+    if unknown:
+        raise ValueError(f"Unknown keys in {os.path.basename(path)}: {', '.join(sorted(unknown))}")
+    return ExperimentConfig(**raw).validate()
+
+
+def save_config(config, path):
+    """Write an ExperimentConfig as a flat TOML file."""
+    lines = ["# CRIS-Hyperfine-GUI experiment configuration"]
+    for key, value in asdict(config).items():
+        if isinstance(value, bool):
+            text = "true" if value else "false"
+        elif isinstance(value, str):
+            text = json.dumps(value)
+        else:
+            text = repr(value)
+        lines.append(f"{key} = {text}")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+@dataclass
+class ScanJob:
+    """One scan folder to bin, with the isotope it belongs to."""
+    scan_folder: str
+    element: str
+    mass_number: int
+    exact_mass: float
+    config: ExperimentConfig = field(default_factory=ExperimentConfig)
+
+
+def exact_mass_from_elements(element, mass_number, elements_folder):
+    """Look up the exact mass in Elements/<Element>.csv."""
+    csv_path = os.path.join(elements_folder, f"{element.capitalize()}.csv")
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"No data file found for {element} at {csv_path}")
+    df = pd.read_csv(csv_path)
+    match = df[df["Mass"] == int(mass_number)]
+    if match.empty:
+        raise ValueError(f"No isotope with mass {mass_number} found for {element}")
+    return float(match["ExactMass"].values[0])
+
+
+def _make_D(job, scan_index=1):
+    cfg = job.config
+    folder = job.scan_folder if job.scan_folder.endswith(os.sep) else job.scan_folder + os.sep
+    D = Dopplershift_data(
+        mass=int(job.mass_number), scan=scan_index, voltage_scanning=False,
+        wn_channel=cfg.wavenumber_channel, exact_mass=job.exact_mass,
+        data_folder=folder, save_data_path=folder, save_fig_path=folder,
+    )
+    D._exact_mass = job.exact_mass
+    D._PATH = folder
+    D._transition_wavenumber = cfg.transition_wavenumber
+    D.bin_size_voltage = 4.0
+    D.bin_size_MHz = cfg.bin_size_MHz
+    return D
+
+
+def process_scan(job, scan_index=1):
+    """Read, clean, gate and calibrate one scan. Returns (data, D, info)."""
+    cfg = job.config.validate()
+    D = _make_D(job, scan_index)
+    data = D.extract_raw_data(devices_to_read=D._devices, path=D._PATH)
+    n_raw_signal = int((data["channel"] == D._signal_ch).sum())
+    data = D.AdvCutNoise(data, threshold=cfg.noise_threshold, mode=cfg.noise_mode)
+    data = D.gate_tof(data, manual=False if cfg.tof_auto else [cfg.tof_lower, cfg.tof_upper])
+    data = D.filter_scatter(data, filename="iscool2", method="avg", ISCOOL_voltage_multiplier=cfg.iscool_multiplier)
+    data = D.calibrate_CRIS_voltagemeter(data, calibration_factor=cfg.cec_calibration)
+    data = D.gate_wavenumber(data, wavenumber=cfg.wavenumber_channel)
+    info = {
+        "scan_folder": os.path.abspath(job.scan_folder),
+        "element": job.element,
+        "mass_number": int(job.mass_number),
+        "exact_mass": job.exact_mass,
+        "tof_gate_us": [round(D.tof_gate[0], 6), round(D.tof_gate[1], 6)],
+        "raw_signal_counts": n_raw_signal,
+        "signal_counts_after_cuts": int((data["delta_t"] > 0).sum()),
+        "bunches_after_cuts": int(data["bunch_no"].nunique()),
+    }
+    return data, D, info
+
+
+def check_compatible(jobs):
+    """Scans binned together must share the settings that define the frequency axis."""
+    keys = ("transition_wavenumber", "harmonic", "wavenumber_channel", "bin_size_MHz")
+    first = jobs[0].config
+    for job in jobs[1:]:
+        for key in keys:
+            if getattr(job.config, key) != getattr(first, key):
+                raise ValueError(
+                    f"Cannot combine scans with different {key}: "
+                    f"{getattr(first, key)} ({os.path.basename(jobs[0].scan_folder)}) vs "
+                    f"{getattr(job.config, key)} ({os.path.basename(job.scan_folder)})")
+
+
+def bin_scans(jobs, status=None):
+    """Bin one or more scans as one dataset.
+
+    Returns (binned, combined_data, D_template, provenance).
+    """
+    if not jobs:
+        raise ValueError("No scans to bin")
+    check_compatible(jobs)
+    all_data, infos, D_template = [], [], None
+    for idx, job in enumerate(jobs):
+        if status:
+            status(f"Processing {os.path.basename(os.path.normpath(job.scan_folder))} ({idx + 1}/{len(jobs)})...")
+        data, D, info = process_scan(job, scan_index=idx + 1)
+        if len(jobs) > 1:
+            data["bunch_no"] = data["bunch_no"] + idx * BUNCH_OFFSET
+        all_data.append(data)
+        infos.append(info)
+        if D_template is None:
+            D_template = D
+    combined = pd.concat(all_data, ignore_index=True) if len(all_data) > 1 else all_data[0]
+    if status:
+        status("Binning combined data..." if len(jobs) > 1 else "Binning...")
+    binned = D_template.bin_wm_data(combined, freq_multiplier=jobs[0].config.harmonic)
+    provenance = {
+        "program": "CRIS-Hyperfine-GUI",
+        "pipeline_version": PIPELINE_VERSION,
+        "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "config": asdict(jobs[0].config),
+        "scans": infos,
+        "n_bins": int(len(binned)),
+        "total_counts": int(binned["y"].sum()),
+        "total_bunches": int(binned["bunches"].sum()),
+    }
+    return binned, combined, D_template, provenance
+
+
+def export_binned(binned, provenance, path):
+    """Write the binned CSV (';'-separated, as before) and a <name>.settings.json next to it."""
+    binned.to_csv(path, sep=";")
+    settings_path = os.path.splitext(path)[0] + ".settings.json"
+    with open(settings_path, "w", encoding="utf-8") as fh:
+        json.dump(provenance, fh, indent=2, default=lambda o: o.item() if isinstance(o, np.generic) else str(o))
+    return settings_path

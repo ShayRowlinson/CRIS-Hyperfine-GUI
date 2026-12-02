@@ -144,57 +144,84 @@ class Dopplershift_data:
             raise RuntimeError('No tagger loaded')
         return data
 
-    def AdvCutNoise(self, data: pd.DataFrame, threshold: float) -> pd.DataFrame:
-        '''Advanced method to cut noise. BEWARE this can take quite some time
-        The code evaluates every bunch that has a count in the magneTOF signal channel
-        In each of these bunches it flags each row of signal if its delta_t is within range of a interval [dT-threshold, dT+threshold] with dT any delta_t of a count in the noise channel in that bunch
-        If the bunch has some rows (but not all) that are flagged as noise, then they will be discarded
-        Else all rows that are flagged as noise will be converted to empty bunches
-        Then all data not recorded on the signal or empty bunches channel is discarded
+    def AdvCutNoise(self, data: pd.DataFrame, threshold: float, mode: str = 'veto') -> pd.DataFrame:
+        '''Remove signal counts caused by noise, using the noise channel as a veto.
+
+        A signal count is "coincident" when a noise-channel count in the same bunch
+        lies within `threshold` (in delta_t units, microseconds) of it.
+
+        Modes
+        -----
+        'veto' (default)
+            Remove only the coincident signal counts. The bunch is kept, so it still
+            counts towards the number of bunches (exposure).
+        'bunch'
+            Drop every bunch that contains a coincident signal count, counts and
+            exposure together.
+        'legacy'
+            Reproduce the behaviour of versions up to 3.0 exactly: any bunch holding a
+            signal count and a noise count is dropped whole unless every row in it is
+            within `threshold` of a noise count (then it becomes an empty bunch). Use it
+            to compare with results binned by older versions.
+
+        In all modes, noise-channel counts become empty-bunch markers (channel -1) and
+        only signal and empty-bunch rows are returned.
 
         Parameters
         ----------
         data: pd.Dataframe
             all the data for this scan
         threshold: float
-            the delta_t threshold that determines the maximum time difference to differentiate two counts in the signal and noise channel
+            maximum time difference between a signal and a noise count to call them coincident
+        mode: str
+            'veto', 'bunch' or 'legacy'
         Returns
         -------
         pd.DataFrame
         '''
-        data['noise'] = False
-        signal_data = data[(data['channel'] == self._signal_ch)]
-        noise_data = data[(data['channel'] == self._noise_ch)]
-        for timestamp in signal_data['timestamp_copy']:
-            if timestamp in noise_data['timestamp_copy']:
-                try:
-                    diff = abs(noise_data['delta_t'][timestamp] - data['delta_t'][timestamp]).values.reshape(len(noise_data['delta_t'][timestamp]), len(data['delta_t'][timestamp]))
-                    indices = np.argwhere(diff<threshold)
-                    indices = indices.T[1]
-                except:
-                    diff = abs(noise_data['delta_t'][timestamp] - data['delta_t'][timestamp]).values
-                    indices = np.argwhere(diff<threshold)
-                    indices = indices.T[0]
-                # Positional update instead of chained assignment, which silently does nothing
-                # under pandas copy-on-write (pandas >= 3).
-                positions = np.flatnonzero(data.index == timestamp)[indices]
-                data.iloc[positions, data.columns.get_loc('noise')] = True
-                if not np.all(data['noise'][timestamp]) and np.any(data['noise'][timestamp]):
-                    noise_bool = (data['noise'][timestamp].values)
-                    indices_noise = np.argwhere(noise_bool).T[0]
-                    ix = data.index == timestamp
-                    rows = data.loc[ix].iloc[indices_noise].index
-                    data.loc[rows, 'channel'] = 5
-                    data.loc[rows, 'noise'] = False
-        data.loc[(data['channel'] == self._noise_ch),'noise'] = True
-        data.loc[(data['noise'] == True),'channel'] = -1
-        data.loc[(data['noise'] == True),'delta_t'] = -0.005
-        s = np.logical_or.reduce([
-                                data['channel'] == -1, 
-                                data['channel'] == self._signal_ch,
-                                ])
-        data = data[s]
-        return data
+        mode = mode.lower()
+        if mode not in ('veto', 'bunch', 'legacy'):
+            raise ValueError(f"Unknown noise-cut mode '{mode}'; use 'veto', 'bunch' or 'legacy'")
+        data = data.copy()
+        ts = data['timestamp_copy'].to_numpy()
+        ch = data['channel'].to_numpy()
+        dt = data['delta_t'].to_numpy()
+        pos = np.arange(len(data))
+        is_sig = ch == self._signal_ch
+        is_noise = ch == self._noise_ch
+        noise = pd.DataFrame({'ts': ts[is_noise], 'ndt': dt[is_noise]})
+
+        def near_noise(mask):
+            """Boolean array: rows in `mask` within threshold of a noise count in their bunch."""
+            rows = pd.DataFrame({'ts': ts[mask], 'dt': dt[mask], 'pos': pos[mask]})
+            pairs = rows.merge(noise, on='ts')
+            hit = pairs.loc[(pairs['dt'] - pairs['ndt']).abs() < threshold, 'pos'].unique()
+            out = np.zeros(len(data), dtype=bool)
+            out[hit] = True
+            return out
+
+        drop = np.zeros(len(data), dtype=bool)
+        if mode == 'veto':
+            flagged = near_noise(is_sig) | is_noise
+        elif mode == 'bunch':
+            coincident = near_noise(is_sig)
+            drop = np.isin(ts, np.unique(ts[coincident]))
+            flagged = is_noise & ~drop
+        else:  # legacy
+            bunches = np.intersect1d(np.unique(ts[is_sig]), np.unique(ts[is_noise]))
+            in_bunch = np.isin(ts, bunches)
+            flagged_rows = near_noise(in_bunch)
+            per_bunch = pd.DataFrame({'ts': ts[in_bunch], 'flagged': flagged_rows[in_bunch]}).groupby('ts')['flagged'].all()
+            partial = per_bunch.index[~per_bunch.to_numpy()].to_numpy()
+            drop = np.isin(ts, partial)
+            flagged = (flagged_rows | is_noise) & ~drop
+
+        data['noise'] = flagged
+        data.loc[flagged, 'channel'] = -1
+        data.loc[flagged, 'delta_t'] = -0.005
+        ch = data['channel'].to_numpy()
+        keep = ~drop & ((ch == -1) | (ch == self._signal_ch))
+        return data[keep]
 
     def SimpleCutNoise(self, data: pd.DataFrame) -> pd.DataFrame:
         '''Simple method to cut noise. The code cuts all data that is not in the signal or empty bunches channel

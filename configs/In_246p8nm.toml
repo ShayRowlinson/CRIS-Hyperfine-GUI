@@ -1,0 +1,15 @@
+# CRIS-Hyperfine-GUI experiment configuration
+# Indium, 246.8 nm line: 5p 2P3/2 (2213 cm-1) -> 2S1/2 (42718 cm-1). Third harmonic of the wavemeter reading.
+# The transition value is the one used to bin scan 3596.
+name = "In 246.8 nm"
+transition_wavenumber = 40506.421
+harmonic = 3
+wavenumber_channel = "wavenumber_1"
+iscool_multiplier = 10001.645
+cec_calibration = 1.00503
+noise_threshold = 0.15
+noise_mode = "veto"
+bin_size_MHz = 20.0
+tof_auto = true
+tof_lower = 0.0
+tof_upper = 30.0
