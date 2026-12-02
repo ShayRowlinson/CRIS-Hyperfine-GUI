@@ -1,0 +1,13 @@
+# Conda environment for CRIS-Hyperfine-GUI (macOS and Windows 11).
+#   conda env create -f environment.yml
+#   conda activate cris-hfs
+#   python main_v3.py
+name: cris-hfs
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - tk
+  - pip
+  - pip:
+      - -r requirements-dev.txt

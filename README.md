@@ -10,7 +10,40 @@ Please extract the zip file into the folder where the python files are stored.
 
 -----------------------------------------------------------------------------------------------------------------------------------
 
-Ensure SATLAS2 is installed!
+Installation
+------------
+
+Use a fresh environment so the tested versions are installed (SATLAS2 0.4.0 does not work with SciPy 1.15 or newer).
+
+With conda (recommended on macOS and Windows 11):
+
+    conda env create -f environment.yml
+    conda activate cris-hfs
+    python main_v3.py
+
+Or with pip (Python 3.10 to 3.13):
+
+    python -m venv .venv
+    .venv\Scripts\activate        (Windows)   or   source .venv/bin/activate   (macOS)
+    pip install -r requirements.txt
+    python main_v3.py
+
+Running the tests
+-----------------
+
+    pip install -r requirements-dev.txt
+    pytest
+
+Tests on simulated spectra always run. The regression tests on real data (In-115, scan 3596) run only when
+the environment variable CRIS_TEST_DATA points to a folder holding scan_3596/ and 3596.csv; the data is not stored
+in this public repository.
+
+Binning: transition and TOF gate
+--------------------------------
+
+Enter the transition wavenumber (cm⁻¹) in the Binning tab; it is no longer fixed to the Sb line.
+"Auto TOF gate" (on by default) gates on the main TOF peak, between the points where counts drop below 5% of
+the peak height. Untick it to type a manual gate. The chosen gate is shown in the status line.
 
 Full functionality of GUI requires the following:
 

@@ -97,6 +97,19 @@ class Binning(ttk.Frame):
         ttk.Label(param_frame, text="–").grid(row=2, column=6, sticky='w')
         tof_upper_entry.grid(row=2, column=7, sticky='w', pady=3)
 
+        ttk.Label(param_frame, text="Transition (cm⁻¹):").grid(row=1, column=4, sticky='e', pady=3)
+        self.transition_var = StringVar(value=str(Dopplershift_data._transition_wavenumber))
+        transition_entry = ttk.Entry(param_frame, textvariable=self.transition_var, width=12)
+        transition_entry.grid(row=1, column=5, columnspan=2, sticky='w', pady=3)
+
+        self.tof_auto_var = tk.BooleanVar(value=True)
+        tof_auto_check = ttk.Checkbutton(
+            param_frame, text="Auto TOF gate", variable=self.tof_auto_var,
+            command=self._on_tof_auto_toggled
+        )
+        tof_auto_check.grid(row=3, column=4, columnspan=2, sticky='w', pady=3)
+        self._tof_entries = (tof_lower_entry, tof_upper_entry)
+
         ttk.Label(param_frame, text="Bin size (MHz):").grid(row=3, column=0, sticky='e', pady=3)
         self.bin_size_var = StringVar(value="30")
         bin_size_entry = ttk.Entry(param_frame, textvariable=self.bin_size_var, width=10)
@@ -111,6 +124,15 @@ class Binning(ttk.Frame):
             command=self._redraw_plot_mode
         )
         spectra_mode_check.grid(row=3, column=7, sticky='e', padx=(6, 4), pady=(2, 0))
+        self._on_tof_auto_toggled()
+
+    def _on_tof_auto_toggled(self):
+        """
+        Grey out the manual TOF gate fields while the automatic gate is on.
+        """
+        state = 'disabled' if self.tof_auto_var.get() else 'normal'
+        for entry in self._tof_entries:
+            entry.config(state=state)
 
     def _build_plot_frame(self):
         """
@@ -199,6 +221,8 @@ class Binning(ttk.Frame):
             tof_lower = float(self.tof_lower_var.get())
             tof_upper = float(self.tof_upper_var.get())
             harmonic = int(self.harmonic_var.get())
+            tof_auto = bool(self.tof_auto_var.get())
+            transition = float(self.transition_var.get())
         except Exception as e:
             messagebox.showerror("Parameter error", str(e))
             return
@@ -212,10 +236,13 @@ class Binning(ttk.Frame):
             bin_size_MHz=bin_size_MHz,
             tof_lower=tof_lower,
             tof_upper=tof_upper,
-            harmonic=harmonic
+            harmonic=harmonic,
+            tof_auto=tof_auto,
+            transition=transition
         )
         self.scan_queue.append(scan_info)
-        display = f"{os.path.basename(scan_folder)} | {element}-{mass_number} | TOF: {tof_lower}-{tof_upper}μs"
+        tof_text = "auto" if tof_auto else f"{tof_lower}-{tof_upper}μs"
+        display = f"{os.path.basename(scan_folder)} | {element}-{mass_number} | TOF: {tof_text}"
         self.scan_listbox.insert(tk.END, display)
         self.set_status(f"Added scan: {display}")
 
@@ -276,6 +303,7 @@ class Binning(ttk.Frame):
 
         try:
             all_data = []
+            gates = []
             D_template = None
             for idx, scan in enumerate(self.scan_queue):
                 D = Dopplershift_data(
@@ -284,13 +312,15 @@ class Binning(ttk.Frame):
                     data_folder=scan["scan_folder"], save_data_path=scan["scan_folder"], save_fig_path=scan["scan_folder"]
                 )
                 D._exact_mass = scan["exact_mass"]
+                D._transition_wavenumber = scan["transition"]
                 D._PATH = scan["scan_folder"] if scan["scan_folder"].endswith(os.sep) else scan["scan_folder"] + os.sep
                 D.bin_size_voltage = 4.0
                 D.bin_size_MHz = scan["bin_size_MHz"]
 
                 data = D.extract_raw_data(devices_to_read=D._devices, path=D._PATH)
                 data = D.AdvCutNoise(data, threshold=0.15)
-                data = D.gate_tof(data, manual=[scan["tof_lower"], scan["tof_upper"]])
+                data = D.gate_tof(data, manual=False if scan["tof_auto"] else [scan["tof_lower"], scan["tof_upper"]])
+                gates.append(f"{D.tof_gate[0]:.2f}-{D.tof_gate[1]:.2f} μs")
                 data = D.filter_scatter(data, filename='iscool2', method='avg', ISCOOL_voltage_multiplier=10001.645)
                 data = D.calibrate_CRIS_voltagemeter(data, calibration_factor=1.005030)
                 data = D.gate_wavenumber(data, wavenumber=D._wn_channel)
@@ -303,7 +333,7 @@ class Binning(ttk.Frame):
             self.binned_data = D_template.bin_wm_data(combined_data, freq_multiplier=scan["harmonic"])
             self.set_status("Plotting...")
             self.after(0, self.plot_results, combined_data, D_template)
-            self.set_status("Binning complete. Data may now be exported.")
+            self.set_status(f"Binning complete (TOF gate {', '.join(gates)}). Data may now be exported.")
             self.set_running_state(False)
         except Exception as e:
             self.set_status(f"Error during binning: {e}")
@@ -330,6 +360,8 @@ class Binning(ttk.Frame):
             tof_lower = float(self.tof_lower_var.get())
             tof_upper = float(self.tof_upper_var.get())
             harmonic = int(self.harmonic_var.get())
+            tof_auto = bool(self.tof_auto_var.get())
+            transition = float(self.transition_var.get())
         except Exception as e:
             messagebox.showerror("Parameter error", str(e))
             return
@@ -341,19 +373,21 @@ class Binning(ttk.Frame):
                 data_folder=scan_folder, save_data_path=scan_folder, save_fig_path=scan_folder
             )
             D._exact_mass = exact_mass
+            D._transition_wavenumber = transition
             D._PATH = scan_folder if scan_folder.endswith(os.sep) else scan_folder + os.sep
             D.bin_size_voltage = 4.0
             D.bin_size_MHz = bin_size_MHz
     
             data = D.extract_raw_data(devices_to_read=D._devices, path=D._PATH)
             data = D.AdvCutNoise(data, threshold=0.15)
-            data = D.gate_tof(data, manual=[tof_lower, tof_upper])
+            data = D.gate_tof(data, manual=False if tof_auto else [tof_lower, tof_upper])
             data = D.filter_scatter(data, filename='iscool2', method='avg', ISCOOL_voltage_multiplier=10001.645)
             data = D.calibrate_CRIS_voltagemeter(data, calibration_factor=1.005030)
             data = D.gate_wavenumber(data, wavenumber=D._wn_channel)
             binned = D.bin_wm_data(data, freq_multiplier=harmonic)
             self.binned_data = binned
-            self.set_status(f"Binned single scan: {element}-{mass_number} from {os.path.basename(scan_folder)}")
+            self.set_status(f"Binned single scan: {element}-{mass_number} from {os.path.basename(scan_folder)} "
+                            f"(TOF gate {D.tof_gate[0]:.2f}-{D.tof_gate[1]:.2f} μs)")
             self.after(0, self.plot_results, data, D)
             self.set_running_state(False)
         except Exception as e:
