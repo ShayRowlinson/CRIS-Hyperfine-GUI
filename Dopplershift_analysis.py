@@ -38,7 +38,7 @@ class Dopplershift_data:
     bin_size_voltage = 2
     bin_size_MHz = 30
     _bin_size_cm = bin_size_MHz*0.0000334
-    min_TOFgate_width = 10 #microseconds (in case the Q switch of the non res in TOF is higher than the actual bunch, the Q switch gives a very narrow TOF so this is the minimum width the TOF gate should be)
+    min_TOFgate_width = 1 #microseconds. The old check compared bin indices (0.1 us bins) with 10, so 1 us keeps the same behaviour (in case the Q switch of the non res in TOF is higher than the actual bunch, the Q switch gives a very narrow TOF so this is the minimum width the TOF gate should be)
     _transition_wavenumber = 45945.340 # in cm^-1
     # mass range over which you want to interpolate ISCOOL over (tbh you can choose 1, 100000 if you want, its more in the case if you want to omit a certain mass)
     mass_range = [1,99999999] 
@@ -175,7 +175,10 @@ class Dopplershift_data:
                     diff = abs(noise_data['delta_t'][timestamp] - data['delta_t'][timestamp]).values
                     indices = np.argwhere(diff<threshold)
                     indices = indices.T[0]
-                data['noise'][timestamp].iloc[indices] = True
+                # Positional update instead of chained assignment, which silently does nothing
+                # under pandas copy-on-write (pandas >= 3).
+                positions = np.flatnonzero(data.index == timestamp)[indices]
+                data.iloc[positions, data.columns.get_loc('noise')] = True
                 if not np.all(data['noise'][timestamp]) and np.any(data['noise'][timestamp]):
                     noise_bool = (data['noise'][timestamp].values)
                     indices_noise = np.argwhere(noise_bool).T[0]
@@ -227,38 +230,42 @@ class Dopplershift_data:
         tof_bins = np.arange(self.tof_lower, self.tof_upper+self.tof_binsize, self.tof_binsize)
         tof, tof_edges = np.histogram(a = data['delta_t'], bins = tof_bins)
         tof_centers = tof_edges[:-1] + np.diff(tof_edges)/2
-        TOF_spectrum = np.array([tof_centers,tof])
+        # Kept so the GUI can plot the TOF spectrum and the chosen gate.
+        # No pyplot here: this runs in the binning worker thread, and pyplot
+        # from a non-GUI thread can crash Tk (notably on macOS).
+        self.tof_spectrum = (tof_centers, tof)
         if manual:
-            tfig, tax = plt.subplots()#figsize = (14,9))
-            plt.plot(tof_centers, tof, label = 'Counts per bunch', color = 'k')
-            plt.axvspan(manual[0], manual[1], color = '#0066FF', alpha = 0.5, label = 'Time gate')
-            plt.xlim([0,manual[1] + 50])            
-            plt.xlabel(r'Time since bunch release ($\mu$s)', fontsize = 14)
-            tax.tick_params(axis='both', which='major', labelsize=14)
-            plt.ylabel('Counts', fontsize = 14)
-            plt.legend(fontsize = 14)
-            plt.title(str(self._mass)+" Scan "+str(self._scan))
-            data.loc[((data['delta_t'] < manual[0]) | (data['delta_t'] > manual[1])), 'delta_t'] = -0.005
-            data.loc[((data['delta_t'] < manual[0]) | (data['delta_t'] > manual[1])), 'channel'] = -1
-            return data.loc[(data['delta_t'] < 0) | ( (data['delta_t'] > manual[0]) & (data['delta_t'] < manual[1]))]
-        indexmax = int(np.where(TOF_spectrum[1] == max(tof))[0][0])
-        indexleftbound = np.array(np.where(TOF_spectrum[1][0:indexmax] < (1-0.95) * max(tof)))[0][-1]
-        indexrightbound = np.array(np.where(TOF_spectrum[1][indexmax:] < (1-0.95) * max(tof)))[0][0] + indexmax
-        if indexrightbound - indexleftbound < self.min_TOFgate_width: 
-            raise RuntimeError('TOF gate too narrow')
-        tfig, tax = plt.subplots()#figsize = (14,9))
-        plt.plot(tof_centers, tof, label = 'Counts per bunch', color = 'k')
-        plt.axvspan(TOF_spectrum[0][indexleftbound], TOF_spectrum[0][indexrightbound], color = '#0066FF', alpha = 0.5, label = 'Time gate')
-        plt.xlim([0,TOF_spectrum[0][indexrightbound] + 50])
-        plt.xlabel(r'Time since bunch release ($\mu$s)', fontsize = 14)
-        tax.tick_params(axis='both', which='major', labelsize=14)
-        plt.ylabel('Counts', fontsize = 14)
-        plt.legend(fontsize = 14)
-        plt.title(str(self._mass)+" Scan "+str(self._scan))
-        plt.savefig(f'{self._SAVEPATH_FIG}{self._scan}_tof.png', dpi = 400, bbox_inches='tight')
-        data.loc[((data['delta_t'] < TOF_spectrum[0][indexleftbound]) | (data['delta_t'] > TOF_spectrum[0][indexrightbound])), 'delta_t'] = -0.005
-        data.loc[((data['delta_t'] < TOF_spectrum[0][indexleftbound]) | (data['delta_t'] > TOF_spectrum[0][indexrightbound])), 'channel'] = -1
-        return data.loc[(data['delta_t'] < 0) | ( (data['delta_t'] > TOF_spectrum[0][indexleftbound]) & (data['delta_t'] < TOF_spectrum[0][indexrightbound]))]
+            lower, upper = float(manual[0]), float(manual[1])
+        else:
+            lower, upper = self.auto_tof_gate(tof_centers, tof)
+        self.tof_gate = (lower, upper)
+        outside = (data['delta_t'] < lower) | (data['delta_t'] > upper)
+        data.loc[outside, 'delta_t'] = -0.005
+        data.loc[outside, 'channel'] = -1
+        return data.loc[(data['delta_t'] < 0) | ((data['delta_t'] > lower) & (data['delta_t'] < upper))]
+
+    def auto_tof_gate(self, tof_centers: ArrayLike, tof: ArrayLike, fraction: float = 0.05) -> tuple:
+        '''Find the TOF gate automatically: the region around the highest TOF peak
+        where counts stay above `fraction` of the peak height (default 5%).
+
+        Returns
+        -------
+        (lower, upper) gate edges in microseconds
+        '''
+        tof = np.asarray(tof)
+        if tof.size == 0 or tof.max() <= 0:
+            raise RuntimeError('No counts in the TOF spectrum, cannot set an automatic TOF gate')
+        threshold = fraction * tof.max()
+        indexmax = int(np.argmax(tof))
+        below_left = np.flatnonzero(tof[:indexmax] < threshold)
+        below_right = np.flatnonzero(tof[indexmax:] < threshold)
+        indexleftbound = int(below_left[-1]) if below_left.size else 0
+        indexrightbound = int(below_right[0]) + indexmax if below_right.size else len(tof) - 1
+        width = tof_centers[indexrightbound] - tof_centers[indexleftbound]
+        if width < self.min_TOFgate_width:
+            raise RuntimeError(f'Automatic TOF gate too narrow ({width:.2f} us < {self.min_TOFgate_width} us): '
+                               'the highest TOF peak may be laser (Q-switch) noise. Set the gate manually.')
+        return float(tof_centers[indexleftbound]), float(tof_centers[indexrightbound])
 
     def filter_scatter(self, data: pd.DataFrame, filename: str, method: str, ISCOOL_voltage_multiplier: float, **args) -> pd.DataFrame:
         '''Filtering of ISCOOL readout. Three methods are possible: average, linear spline or Savitzky-Golay filter

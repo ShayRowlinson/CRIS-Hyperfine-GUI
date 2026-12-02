@@ -23,7 +23,7 @@ import pandas as pd
 import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
-import satlas2 as satlas2
+import hfs_fitting
 from matplotlib.figure import Figure
 import joblib
 
@@ -251,23 +251,9 @@ class Fitting(ttk.Frame):
         yerr_data = (self.data['yerr'] / self.data['bunches']).to_numpy()
         params = self._collect_fit_params(fit_num)
         
-        source = satlas2.Source(x_data, y_data, yerr_data, name=f'Estimate_Source_{fit_num}')
-        hfs = satlas2.interface.HFSModel(
-            I=params["I"],
-            J=[params["J_l"], params["J_u"]],
-            ABC=[params["A_l"], params["A_u"], params["B_l"], params["B_u"], 0, 0],
-            centroid=params["df"],
-            scale=params["scale"],
-            fwhm=[params["FWHMg"], params["FWHMl"]],
-            background_params=[params["background"]],
-            use_racah=params["racah"]
-        )
-        source.addModel(hfs)
-        bkg_model = satlas2.Polynomial([params["background"]], name=f'bkg_est_{fit_num}')
-        source.addModel(bkg_model)
-        
+        hfs = hfs_fitting.build_hfs(params, fit_num)
         fit_x = np.linspace(x_data.min(), x_data.max(), 500)
-        estimate_curve = source.evaluate(fit_x)
+        estimate_curve = hfs_fitting.evaluate(x_data, [hfs], params["background"], fit_x)
         self.fits[fit_num]["estimate_curve"] = estimate_curve
         self.fits[fit_num]["fit_x"] = fit_x
         self._plot_data()
@@ -355,79 +341,27 @@ class Fitting(ttk.Frame):
         y = (self.data['y'] / self.data['bunches']).to_numpy()
         yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
 
-        datasource = satlas2.Source(x, y, yerr, name='Fit')
         active_models = {}
-
         for fit_num in fits_to_run:
             params = self._collect_fit_params(fit_num)
-            hfs = satlas2.interface.HFSModel(
-                I=params["I"],
-                J=[params["J_l"], params["J_u"]],
-                ABC=[params["A_l"], params["A_u"], params["B_l"], params["B_u"], 0, 0],
-                centroid=params["df"],
-                scale=params["scale"],
-                fwhm=[params["FWHMg"], params["FWHMl"]],
-                background_params=[params["background"]],
-                use_racah=params["racah"]
-            )
-            
-            # Match standard variation behavior
-            
-            # Explicitly force native python boolean mapping for all relevant parameters
-            vary_dict = {
-                'scale': True,
-                'centroid': True,
-                'Al': not bool(self.A_l_fix[fit_num].get()),
-                'Au': not bool(self.A_u_fix[fit_num].get()),
-                'Bl': not bool(self.B_l_fix[fit_num].get()),
-                'Bu': not bool(self.B_u_fix[fit_num].get()),
-                'Cl': False,
-                'Cu': False
+            hfs = hfs_fitting.build_hfs(params, fit_num)
+            fix = {
+                'Al': bool(self.A_l_fix[fit_num].get()),
+                'Au': bool(self.A_u_fix[fit_num].get()),
+                'Bl': bool(self.B_l_fix[fit_num].get()),
+                'Bu': bool(self.B_u_fix[fit_num].get()),
             }
-            hfs.set_variation(vary_dict)
-
-            # Fail-safe: ensure underlying parameter objects respect our vary flags
-            for p_name, vary_bool in vary_dict.items():
-                if p_name in hfs.params:
-                    hfs.params[p_name].vary = vary_bool
-
-            # Use ratio linkage if selected - implement as expression and explicitly mark linked param as fixed
-            if self.Au_Al_fix[fit_num].get() and self.A_ratio[fit_num] is not None:
-                # Safeguard: if Al is zero and fixed, ensure Au is not varied
-                if params["A_l"] == 0 and not vary_dict['Al']:
-                    if 'Au' in hfs.params:
-                        hfs.params['Au'].vary = False
-                else:
-                    ratio = self.A_ratio[fit_num]
-                    hfs.set_expr({'Au': [f'{ratio}', 'Al']})
-                    if 'Au' in hfs.params:
-                        hfs.params['Au'].vary = False
-            # Otherwise Au stays with the requested variation state (already applied above)
-
-            # B ratio linkage
-            if self.Bu_Bl_fix[fit_num].get() and self.B_ratio[fit_num] is not None:
-                if params["B_l"] == 0 and not vary_dict['Bl']:
-                    if 'Bu' in hfs.params:
-                        hfs.params['Bu'].vary = False
-                else:
-                    ratio = self.B_ratio[fit_num]
-                    hfs.set_expr({'Bu': [f'{ratio}', 'Bl']})
-                    if 'Bu' in hfs.params:
-                        hfs.params['Bu'].vary = False
-            datasource.addModel(hfs)
+            A_ratio = self.A_ratio[fit_num] if self.Au_Al_fix[fit_num].get() else None
+            B_ratio = self.B_ratio[fit_num] if self.Bu_Bl_fix[fit_num].get() else None
+            hfs_fitting.apply_constraints(hfs, fit_num, fix=fix, A_ratio=A_ratio, B_ratio=B_ratio)
             active_models[fit_num] = hfs
 
         repr_bkg = self.background_vars[fits_to_run[0]].get()
-        bkg_model = satlas2.Polynomial([repr_bkg], name='bkg')
-        datasource.addModel(bkg_model)
 
-        f = satlas2.Fitter()
-        f.addSource(datasource)
-        
         try:
-            f.fit()
-            report = f.reportFit()
-            if "uncertainties could not be estimated" in report:
+            f, datasource, report = hfs_fitting.fit_spectrum(
+                x, y, yerr, list(active_models.values()), repr_bkg)
+            if not hfs_fitting.uncertainties_estimated(report):
                 for fit_num in fits_to_run:
                     messagebox.showwarning(
                         "Uncertainties Not Estimated",
