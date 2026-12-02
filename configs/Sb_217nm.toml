@@ -1,0 +1,14 @@
+# CRIS-Hyperfine-GUI experiment configuration
+# Antimony, 217.6 nm line. These are the values that were hard-coded up to version 3.0.
+name = "Sb 217.6 nm"
+transition_wavenumber = 45945.34
+harmonic = 4
+wavenumber_channel = "wavenumber_1"
+iscool_multiplier = 10001.645
+cec_calibration = 1.00503
+noise_threshold = 0.15
+noise_mode = "veto"
+bin_size_MHz = 30.0
+tof_auto = true
+tof_lower = 0.0
+tof_upper = 30.0

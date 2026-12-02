@@ -20,22 +20,21 @@ TRANSITION = 40506.421  # cm^-1, In 246.8 nm line, as used for the reference fil
 EXACT_MASS = 114.903878
 
 
+def make_job(**config_changes):
+    import binning_pipeline as bp
+    cfg = bp.ExperimentConfig(transition_wavenumber=TRANSITION, harmonic=3, bin_size_MHz=10,
+                              tof_auto=True, noise_mode="legacy")
+    for key, value in config_changes.items():
+        setattr(cfg, key, value)
+    return bp.ScanJob(os.path.join(DATA, "scan_3596"), "In", 115, EXACT_MASS, cfg)
+
+
 @pytest.fixture(scope="module")
 def binned():
-    from Dopplershift_analysis import Dopplershift_data
-    folder = os.path.join(DATA, "scan_3596") + os.sep
-    D = Dopplershift_data(mass=115, scan=1, voltage_scanning=False, wn_channel="wavenumber_1",
-                          exact_mass=EXACT_MASS, data_folder=folder, save_data_path=folder, save_fig_path=folder)
-    D._exact_mass = EXACT_MASS
-    D._transition_wavenumber = TRANSITION
-    D.bin_size_MHz = 10
-    data = D.extract_raw_data(devices_to_read=D._devices, path=folder)
-    data = D.AdvCutNoise(data, threshold=0.15)
-    data = D.gate_tof(data, manual=False)
-    data = D.filter_scatter(data, filename="iscool2", method="avg", ISCOOL_voltage_multiplier=10001.645)
-    data = D.calibrate_CRIS_voltagemeter(data, calibration_factor=1.005030)
-    data = D.gate_wavenumber(data, wavenumber=D._wn_channel)
-    return D, D.bin_wm_data(data, freq_multiplier=3).reset_index(drop=True)
+    """Binned with the version 3.0 noise cut, the way the reference file was made."""
+    import binning_pipeline as bp
+    b, _, D, provenance = bp.bin_scans([make_job()])
+    return D, b.reset_index(drop=True), provenance
 
 
 @pytest.fixture(scope="module")
@@ -44,12 +43,12 @@ def reference():
 
 
 def test_auto_tof_gate(binned):
-    D, _ = binned
+    D, _, _ = binned
     assert D.tof_gate == pytest.approx((15.65, 19.55), abs=1e-6)
 
 
 def test_binning_matches_reference(binned, reference):
-    _, b = binned
+    _, b, _ = binned
     assert len(b) == len(reference) == 396
     np.testing.assert_array_equal(b["y"].to_numpy(), reference["y"].to_numpy())
     np.testing.assert_allclose(b["x"].to_numpy(), reference["x"].to_numpy(), atol=0.01)
@@ -57,6 +56,33 @@ def test_binning_matches_reference(binned, reference):
     # One bunch can land in a neighbouring bin through rounding at a bin edge.
     assert b["bunches"].sum() == reference["bunches"].sum()
     assert np.abs(b["bunches"].to_numpy() - reference["bunches"].to_numpy()).max() <= 1
+
+
+def test_veto_mode_on_quiet_scan(binned):
+    """Scan 3596 has 13 noise counts and none coincide with signal, so veto and legacy agree on counts."""
+    import binning_pipeline as bp
+    b, _, _, prov = bp.bin_scans([make_job(noise_mode="veto")])
+    _, ref, ref_prov = binned
+    assert prov["total_counts"] == ref_prov["total_counts"] == 76864
+
+
+def test_combining_scan_with_itself_doubles_counts_and_bunches(binned):
+    """Bunch numbers are made unique per scan, so the same scan twice gives twice the exposure."""
+    import binning_pipeline as bp
+    _, single, prov1 = binned
+    b, _, _, prov2 = bp.bin_scans([make_job(), make_job()])
+    assert prov2["total_counts"] == 2 * prov1["total_counts"]
+    assert prov2["total_bunches"] == 2 * prov1["total_bunches"]
+
+
+def test_export_writes_settings(binned, tmp_path):
+    import json
+    import binning_pipeline as bp
+    _, b, prov = binned
+    settings = bp.export_binned(b, prov, str(tmp_path / "3596.csv"))
+    saved = json.load(open(settings))
+    assert saved["config"]["transition_wavenumber"] == TRANSITION
+    assert saved["scans"][0]["tof_gate_us"] == pytest.approx([15.65, 19.55])
 
 
 def test_fit_from_good_start(reference):

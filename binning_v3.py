@@ -19,13 +19,21 @@ import os
 import tkinter as tk
 from tkinter import ttk, filedialog, StringVar, messagebox
 import threading
+import queue
 import pandas as pd
 import matplotlib
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec
 matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
-from Dopplershift_analysis import Dopplershift_data
+from dataclasses import replace
+import binning_pipeline as bp
+
+NOISE_MODE_LABELS = {
+    "Veto coincident count": "veto",
+    "Drop whole bunch": "bunch",
+    "Legacy (v3.0)": "legacy",
+}
 
 class Binning(ttk.Frame):
     """
@@ -40,7 +48,13 @@ class Binning(ttk.Frame):
         self.grid_columnconfigure(0, weight=1)
         self.binned_data = None
         self.scan_queue = []
+        self.provenance = None
+        self.config = bp.ExperimentConfig()
+        # The binning thread never touches Tk: it puts callables here and the GUI thread runs them.
+        self._ui_queue = queue.Queue()
         self._build_gui()
+        self.after(100, self._poll_ui_queue)
+        self._fields_from_config(self.config)
 
     def _build_gui(self):
         """
@@ -98,7 +112,7 @@ class Binning(ttk.Frame):
         tof_upper_entry.grid(row=2, column=7, sticky='w', pady=3)
 
         ttk.Label(param_frame, text="Transition (cm⁻¹):").grid(row=1, column=4, sticky='e', pady=3)
-        self.transition_var = StringVar(value=str(Dopplershift_data._transition_wavenumber))
+        self.transition_var = StringVar()
         transition_entry = ttk.Entry(param_frame, textvariable=self.transition_var, width=12)
         transition_entry.grid(row=1, column=5, columnspan=2, sticky='w', pady=3)
 
@@ -124,7 +138,80 @@ class Binning(ttk.Frame):
             command=self._redraw_plot_mode
         )
         spectra_mode_check.grid(row=3, column=7, sticky='e', padx=(6, 4), pady=(2, 0))
+
+        ttk.Label(param_frame, text="Noise cut:").grid(row=4, column=0, sticky='e', pady=3)
+        self.noise_mode_var = StringVar()
+        noise_combo = ttk.Combobox(param_frame, textvariable=self.noise_mode_var, state='readonly',
+                                   values=list(NOISE_MODE_LABELS), width=22)
+        noise_combo.grid(row=4, column=1, sticky='w', pady=3)
+        ttk.Label(param_frame, text="Window (μs):").grid(row=4, column=2, sticky='e', pady=3)
+        self.noise_threshold_var = StringVar()
+        ttk.Entry(param_frame, textvariable=self.noise_threshold_var, width=8).grid(row=4, column=3, sticky='w', pady=3)
+
+        ttk.Label(param_frame, text="Experiment:").grid(row=4, column=4, sticky='e', pady=3)
+        self.config_name_var = StringVar()
+        ttk.Label(param_frame, textvariable=self.config_name_var).grid(row=4, column=5, sticky='w', pady=3)
+        ttk.Button(param_frame, text="Load config...", command=self.load_config).grid(row=4, column=6, sticky='ew', padx=(0, 6))
+        ttk.Button(param_frame, text="Save config...", command=self.save_config).grid(row=4, column=7, sticky='ew', padx=(16, 0))
+
+    def _fields_from_config(self, cfg):
+        """
+        Fill the parameter fields from an ExperimentConfig.
+        """
+        self.config = cfg
+        self.config_name_var.set(cfg.name)
+        self.transition_var.set(repr(cfg.transition_wavenumber))
+        self.harmonic_var.set(str(cfg.harmonic))
+        self.bin_size_var.set(f"{cfg.bin_size_MHz:g}")
+        self.tof_auto_var.set(cfg.tof_auto)
+        self.tof_lower_var.set(f"{cfg.tof_lower:g}")
+        self.tof_upper_var.set(f"{cfg.tof_upper:g}")
+        label = {v: k for k, v in NOISE_MODE_LABELS.items()}[cfg.noise_mode]
+        self.noise_mode_var.set(label)
+        self.noise_threshold_var.set(f"{cfg.noise_threshold:g}")
         self._on_tof_auto_toggled()
+
+    def _config_from_fields(self):
+        """
+        ExperimentConfig from the current fields; settings without a field come from the loaded config.
+        """
+        return replace(
+            self.config,
+            transition_wavenumber=float(self.transition_var.get()),
+            harmonic=int(self.harmonic_var.get()),
+            bin_size_MHz=float(self.bin_size_var.get()),
+            tof_auto=bool(self.tof_auto_var.get()),
+            tof_lower=float(self.tof_lower_var.get()),
+            tof_upper=float(self.tof_upper_var.get()),
+            noise_mode=NOISE_MODE_LABELS[self.noise_mode_var.get()],
+            noise_threshold=float(self.noise_threshold_var.get()),
+        ).validate()
+
+    def load_config(self):
+        path = filedialog.askopenfilename(
+            title="Load experiment config", initialdir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs"),
+            filetypes=[("Experiment config", "*.toml")])
+        if not path:
+            return
+        try:
+            self._fields_from_config(bp.load_config(path))
+            self.set_status(f"Loaded experiment config: {os.path.basename(path)}")
+        except Exception as e:
+            messagebox.showerror("Config error", f"Could not load {os.path.basename(path)}:\n{e}")
+
+    def save_config(self):
+        try:
+            cfg = self._config_from_fields()
+        except Exception as e:
+            messagebox.showerror("Parameter error", str(e))
+            return
+        path = filedialog.asksaveasfilename(
+            title="Save experiment config", defaultextension=".toml",
+            initialdir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs"),
+            filetypes=[("Experiment config", "*.toml")])
+        if path:
+            bp.save_config(replace(cfg, name=os.path.splitext(os.path.basename(path))[0]), path)
+            self.set_status(f"Saved experiment config: {os.path.basename(path)}")
 
     def _on_tof_auto_toggled(self):
         """
@@ -197,52 +284,35 @@ class Binning(ttk.Frame):
         """
         Find the exact mass from elements CSV for dopplershifting
         """
-        elements_folder = os.path.join(os.path.dirname(__file__), "Elements")
-        csv_path = os.path.join(elements_folder, f"{element.capitalize()}.csv")
-        if not os.path.exists(csv_path):
-            raise FileNotFoundError(f"No data file found for {element} at {csv_path}")
-        df = pd.read_csv(csv_path)
-        match = df[df['Mass'] == int(mass_number)]
-        if match.empty:
-            raise ValueError(f"No isotope with mass {mass_number} found for {element}")
-        return float(match['ExactMass'].values[0])
+        elements_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Elements")
+        return bp.exact_mass_from_elements(element, mass_number, elements_folder)
+
+    def _job_from_fields(self):
+        """
+        Build a ScanJob from the parameter fields. Raises ValueError with a readable message.
+        """
+        scan_folder = self.folder_var.get()
+        if not scan_folder:
+            raise ValueError("No scan folder selected.")
+        element = self.element_var.get().strip()
+        mass_number = self.massnumber_var.get().strip()
+        if not element or not mass_number:
+            raise ValueError("Element symbol and mass number must be provided.")
+        exact_mass = self.get_exact_mass(element, mass_number)
+        return bp.ScanJob(scan_folder=scan_folder, element=element, mass_number=int(mass_number),
+                          exact_mass=exact_mass, config=self._config_from_fields())
 
     def add_scan_to_queue(self):
         try:
-            scan_folder = self.folder_var.get()
-            if not scan_folder:
-                raise ValueError("No scan folder selected.")
-            element = self.element_var.get().strip()
-            mass_number = self.massnumber_var.get().strip()
-            if not element or not mass_number:
-                raise ValueError("Element symbol and mass number must be provided.")
-            exact_mass = self.get_exact_mass(element, mass_number)
-            bin_size_MHz = float(self.bin_size_var.get())
-            tof_lower = float(self.tof_lower_var.get())
-            tof_upper = float(self.tof_upper_var.get())
-            harmonic = int(self.harmonic_var.get())
-            tof_auto = bool(self.tof_auto_var.get())
-            transition = float(self.transition_var.get())
+            job = self._job_from_fields()
         except Exception as e:
             messagebox.showerror("Parameter error", str(e))
             return
-
-        # Save parameters for this scan
-        scan_info = dict(
-            scan_folder=scan_folder,
-            element=element,
-            mass_number=mass_number,
-            exact_mass=exact_mass,
-            bin_size_MHz=bin_size_MHz,
-            tof_lower=tof_lower,
-            tof_upper=tof_upper,
-            harmonic=harmonic,
-            tof_auto=tof_auto,
-            transition=transition
-        )
-        self.scan_queue.append(scan_info)
-        tof_text = "auto" if tof_auto else f"{tof_lower}-{tof_upper}μs"
-        display = f"{os.path.basename(scan_folder)} | {element}-{mass_number} | TOF: {tof_text}"
+        self.scan_queue.append(job)
+        cfg = job.config
+        tof_text = "auto" if cfg.tof_auto else f"{cfg.tof_lower:g}-{cfg.tof_upper:g}μs"
+        display = (f"{os.path.basename(os.path.normpath(job.scan_folder))} | {job.element}-{job.mass_number} | "
+                   f"TOF: {tof_text} | noise: {cfg.noise_mode}")
         self.scan_listbox.insert(tk.END, display)
         self.set_status(f"Added scan: {display}")
 
@@ -256,26 +326,49 @@ class Binning(ttk.Frame):
         self.set_status("Removed scan from queue.")
 
     def export_csv(self):
-        import tkinter.messagebox as mb
-        if self.binned_data is not None:
-            save_path = filedialog.asksaveasfilename(
-                defaultextension=".csv", filetypes=[("CSV", "*.csv")]
-            )
-            if save_path:
-                try:
-                    self.binned_data.to_csv(save_path, sep=';')
-                    mb.showinfo("Export Successful", f"Binned data saved to:\n{save_path}")
-                except Exception as e:
-                    mb.showerror("Save Failed", f"Failed to save file:\n{e}")
+        if self.binned_data is None:
+            messagebox.showwarning("No Data", "No binned data to export.")
+            return
+        save_path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not save_path:
+            return
+        try:
+            settings_path = bp.export_binned(self.binned_data, self.provenance or {}, save_path)
+            messagebox.showinfo("Export Successful",
+                                f"Binned data saved to:\n{save_path}\n\nSettings saved to:\n{settings_path}")
+        except Exception as e:
+            messagebox.showerror("Save Failed", f"Failed to save file:\n{e}")
+
+    def _poll_ui_queue(self):
+        """
+        Run GUI updates queued by the binning thread.
+        """
+        try:
+            while True:
+                func, args = self._ui_queue.get_nowait()
+                func(*args)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_ui_queue)
+
+    def _from_worker(self, func, *args):
+        """
+        Schedule func(*args) on the GUI thread; works from any thread.
+        """
+        if threading.current_thread() is threading.main_thread():
+            func(*args)
         else:
-            mb.showwarning("No Data", "No binned data to export.")
+            self._ui_queue.put((func, args))
 
     def set_status(self, msg):
         """
-        Update the GUI status message
+        Update the GUI status message. Safe to call from the binning thread.
         """
-        self.status_var.set(msg)
-        self.update_idletasks()
+        if threading.current_thread() is threading.main_thread():
+            self.status_var.set(msg)
+            self.update_idletasks()
+        else:
+            self._ui_queue.put((self.status_var.set, (msg,)))
 
     def set_running_state(self, running=True):
         """
@@ -286,113 +379,63 @@ class Binning(ttk.Frame):
 
     def run_binning_thread(self):
         """
-        Start binning in a background thread so the GUI doesn’t freeze.
-        """
-        self.set_running_state(True)
-        self.set_status("Running binning on all queued scans...")
-        threading.Thread(target=self.run_binning, daemon=True).start()
-
-    def run_binning(self):
-        """
-        Runs binning.
+        Start binning in a background thread so the GUI doesn't freeze.
         """
         if not self.scan_queue:
             self.set_status("No scans in queue to bin.")
-            self.set_running_state(False)
             return
+        self.set_running_state(True)
+        self.set_status("Running binning on all queued scans...")
+        threading.Thread(target=self._binning_worker, args=(list(self.scan_queue),), daemon=True).start()
 
-        try:
-            all_data = []
-            gates = []
-            D_template = None
-            for idx, scan in enumerate(self.scan_queue):
-                D = Dopplershift_data(
-                    mass=int(scan["mass_number"]), scan=idx+1, voltage_scanning=False,
-                    wn_channel='wavenumber_1', exact_mass=scan["exact_mass"],
-                    data_folder=scan["scan_folder"], save_data_path=scan["scan_folder"], save_fig_path=scan["scan_folder"]
-                )
-                D._exact_mass = scan["exact_mass"]
-                D._transition_wavenumber = scan["transition"]
-                D._PATH = scan["scan_folder"] if scan["scan_folder"].endswith(os.sep) else scan["scan_folder"] + os.sep
-                D.bin_size_voltage = 4.0
-                D.bin_size_MHz = scan["bin_size_MHz"]
-
-                data = D.extract_raw_data(devices_to_read=D._devices, path=D._PATH)
-                data = D.AdvCutNoise(data, threshold=0.15)
-                data = D.gate_tof(data, manual=False if scan["tof_auto"] else [scan["tof_lower"], scan["tof_upper"]])
-                gates.append(f"{D.tof_gate[0]:.2f}-{D.tof_gate[1]:.2f} μs")
-                data = D.filter_scatter(data, filename='iscool2', method='avg', ISCOOL_voltage_multiplier=10001.645)
-                data = D.calibrate_CRIS_voltagemeter(data, calibration_factor=1.005030)
-                data = D.gate_wavenumber(data, wavenumber=D._wn_channel)
-                all_data.append(data)
-                if D_template is None:
-                    D_template = D  # use first scan's D for binning
-
-            combined_data = pd.concat(all_data, ignore_index=True)
-            self.set_status("Binning combined data...")
-            self.binned_data = D_template.bin_wm_data(combined_data, freq_multiplier=scan["harmonic"])
-            self.set_status("Plotting...")
-            self.after(0, self.plot_results, combined_data, D_template)
-            self.set_status(f"Binning complete (TOF gate {', '.join(gates)}). Data may now be exported.")
-            self.set_running_state(False)
-        except Exception as e:
-            self.set_status(f"Error during binning: {e}")
-            messagebox.showerror(
-                "Binning Error",
-                f"Error: {e}\nEither the mass/scan combination is wrong or the path is wrong."
-            )
-            self.set_running_state(False)
-            
     def bin_current_scan(self):
         """
-        Bin only the scan currently selected in the file menu dialogue.
+        Bin only the scan currently selected in the folder field, in the background.
         """
         try:
-            scan_folder = self.folder_var.get()
-            if not scan_folder:
-                raise ValueError("No scan folder selected.")
-            element = self.element_var.get().strip()
-            mass_number = self.massnumber_var.get().strip()
-            if not element or not mass_number:
-                raise ValueError("Element symbol and mass number must be provided.")
-            exact_mass = self.get_exact_mass(element, mass_number)
-            bin_size_MHz = float(self.bin_size_var.get())
-            tof_lower = float(self.tof_lower_var.get())
-            tof_upper = float(self.tof_upper_var.get())
-            harmonic = int(self.harmonic_var.get())
-            tof_auto = bool(self.tof_auto_var.get())
-            transition = float(self.transition_var.get())
+            job = self._job_from_fields()
         except Exception as e:
             messagebox.showerror("Parameter error", str(e))
             return
-    
+        self.set_running_state(True)
+        self.set_status(f"Binning {os.path.basename(os.path.normpath(job.scan_folder))}...")
+        threading.Thread(target=self._binning_worker, args=([job],), daemon=True).start()
+
+    def run_binning(self):
+        """
+        Bin all queued scans in the calling thread (kept for scripts and tests).
+        """
+        if not self.scan_queue:
+            self.set_status("No scans in queue to bin.")
+            return
+        self._binning_worker(list(self.scan_queue))
+
+    def _binning_worker(self, jobs):
+        """
+        Runs the pipeline, then hands results back to the GUI thread.
+        """
         try:
-            D = Dopplershift_data(
-                mass=int(mass_number), scan=1, voltage_scanning=False,
-                wn_channel='wavenumber_1', exact_mass=exact_mass,
-                data_folder=scan_folder, save_data_path=scan_folder, save_fig_path=scan_folder
-            )
-            D._exact_mass = exact_mass
-            D._transition_wavenumber = transition
-            D._PATH = scan_folder if scan_folder.endswith(os.sep) else scan_folder + os.sep
-            D.bin_size_voltage = 4.0
-            D.bin_size_MHz = bin_size_MHz
-    
-            data = D.extract_raw_data(devices_to_read=D._devices, path=D._PATH)
-            data = D.AdvCutNoise(data, threshold=0.15)
-            data = D.gate_tof(data, manual=False if tof_auto else [tof_lower, tof_upper])
-            data = D.filter_scatter(data, filename='iscool2', method='avg', ISCOOL_voltage_multiplier=10001.645)
-            data = D.calibrate_CRIS_voltagemeter(data, calibration_factor=1.005030)
-            data = D.gate_wavenumber(data, wavenumber=D._wn_channel)
-            binned = D.bin_wm_data(data, freq_multiplier=harmonic)
-            self.binned_data = binned
-            self.set_status(f"Binned single scan: {element}-{mass_number} from {os.path.basename(scan_folder)} "
-                            f"(TOF gate {D.tof_gate[0]:.2f}-{D.tof_gate[1]:.2f} μs)")
-            self.after(0, self.plot_results, data, D)
-            self.set_running_state(False)
+            binned, data, D, provenance = bp.bin_scans(jobs, status=self.set_status)
         except Exception as e:
-            self.set_status(f"Error: {e}")
-            messagebox.showerror("Error", f"Could not bin current scan:\n{e}")
+            self._from_worker(self._binning_failed, e)
+            return
+        self._from_worker(self._binning_done, binned, data, D, provenance)
+
+    def _binning_failed(self, error):
+        self.set_status(f"Error during binning: {error}")
+        self.set_running_state(False)
+        messagebox.showerror("Binning Error", f"Could not bin:\n{error}")
+
+    def _binning_done(self, binned, data, D, provenance):
+        self.binned_data = binned
+        self.provenance = provenance
+        gates = ", ".join(f"{s['tof_gate_us'][0]:.2f}-{s['tof_gate_us'][1]:.2f} μs" for s in provenance["scans"])
+        n = len(provenance["scans"])
+        what = f"{n} scans combined" if n > 1 else "single scan"
+        self.set_status(f"Binned {what}: {provenance['total_counts']} counts in {provenance['n_bins']} bins "
+                        f"(TOF gate {gates}). Data may now be exported.")
+        self.set_running_state(False)
+        self.plot_results(data, D)
 
     def plot_results(self, data, D):
         """
