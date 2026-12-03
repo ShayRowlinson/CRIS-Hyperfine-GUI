@@ -2,7 +2,7 @@
 Package for quick binning of CRIS data and analysis of hyperfine structure, centroid shifts between scans and extraction of nuclear magnetic dipole and electric quadrupole moments.
 
 Version 2 now with scan combination and isomeric fitting.
-Version 3 with elementary machine learning parameter estimation
+Version 3 with automatic starting values (Auto start)
 
 GUI is configured to be ideal for a 1080p monitor. If you're using a higher resolution, increasing the figure sizes likely a good idea
 
@@ -112,7 +112,19 @@ If your data is already normalised to counts per bunch: simply set bunches to 1 
 
 If the fit or show estimate buttons don't do anything: Check your I and Js before looking into data or code.
 
-If error pops up that uncertainties couldn't be estimated: your starting parameters are likely too far away from the final fit
+If error pops up that uncertainties couldn't be estimated: your starting parameters are likely too far away from the final fit. Try Auto start.
+
+### Auto start
+
+Auto start finds starting values for the selected fit from I and the two J values alone, so you do not need to guess A, B and the centroid.
+
+1. Import a binned scan and set I, J lower and J upper.
+2. Tick Fix next to any A or B you already know. Fixed values are kept during the search.
+3. Press Auto start. It finds the peaks, tries every way of assigning them to hyperfine lines, and fits the most promising assignments with SATLAS2 (Racah intensities). This takes about 1 s for a typical In scan and up to about 20 s for large spins such as I = 8.
+4. The best solution is loaded into the sliders and up to five alternatives are listed with their reduced chi-square. If solution 2 fits almost as well, a warning is shown: check both before trusting the result.
+5. Press Fit Peaks to refine.
+
+Auto start fits one state. For a spectrum with an isomer, run it for the ground state first, then set up fit 2 by hand.
 
 -----------------------------------------------------------------------------------------------------------------------------------
 

@@ -25,7 +25,9 @@ matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 import hfs_fitting
 from matplotlib.figure import Figure
-import joblib
+import threading
+import queue
+import auto_start
 
 DEFAULT_J_L = 1.5
 DEFAULT_J_U = 1.5
@@ -170,7 +172,7 @@ class Fitting(ttk.Frame):
         ttk.Button(button_frame, text="Import parameters", command=self._import_parameters).grid(row=0, column=2, padx=10)
         ttk.Button(button_frame, text="Save fit parameters", command=self._save_fit_parameters).grid(row=0, column=3, padx=5)
         ttk.Button(button_frame, text="Expand Plot", command=self._expand_plot).grid(row=0, column=4, padx=5)
-        ttk.Button(button_frame, text="Estimate Parameters", command=self._estimate_parameters).grid(row=0, column=5, padx=5)
+        ttk.Button(button_frame, text="Auto start", command=self._auto_start).grid(row=0, column=5, padx=5)
         ttk.Button(button_frame, text="Clear Fit", command=self._clear_selected_fit).grid(row=0, column=6, padx=5)
 
     def _render_param_widgets(self):
@@ -631,70 +633,82 @@ class Fitting(ttk.Frame):
             self.fit_results_box.insert(tk.END, "No fit result for selected fit yet.")
         self.fit_results_box.config(state='disabled')
             
-    def _estimate_parameters(self):
-        """Use trained ML model to estimate parameters for the loaded scan and set sliders/values."""
+    def _auto_start(self):
+        """Find starting values automatically for the selected fit, from I and J only, in the background."""
         if self.data is None:
             messagebox.showerror("No scan loaded", "Please import a scan CSV first.")
             return
-    
-        element = self.element_var.get().strip()
-        mass_number = self.massnumber_var.get().strip()
-        if not element or not mass_number:
-            messagebox.showerror("Error", "Please provide both element symbol and mass number.")
+        fit = self.selected_fit
+        I = self.I_vars[fit].get()
+        J_l, J_u = self.Jl_var.get(), self.Ju_var.get()
+        if I < 0 or J_l <= 0 or J_u <= 0:
+            messagebox.showerror("Spins needed", "Set I and both J values before running Auto start.")
             return
-    
-        model_path = os.path.join(os.path.dirname(__file__), "ml_models", "fit_predictor.pkl")
-        if not os.path.exists(model_path):
-            messagebox.showerror("Error", f"ML model not found at {model_path}")
-            return
-    
-        try:
-            # Load model and metadata
-            model_data = joblib.load(model_path)
-            model = model_data["model"]
-            elements = model_data["elements"]
-            element_to_idx = model_data.get("element_to_idx", {e: i for i, e in enumerate(elements)})
-            x_grid = np.array(model_data["x_grid"], dtype=float)
-    
-            if element not in element_to_idx:
-                messagebox.showerror("Error", f"Element '{element}' not in trained ML model.")
-                return
-    
-            # Prepare features
-            x_vals = self.data["x"].to_numpy()
-            y_vals = (self.data["y"] / self.data["bunches"]).to_numpy()
-    
-            # Normalise spectrum by area under curve
-            y_area = np.trapezoid(np.abs(y_vals), x_vals) if y_vals.size else 1.0
-            if not np.isfinite(y_area) or y_area <= 0:
-                y_area = 1.0
-            y_norm = y_vals / y_area
-    
-            # Interpolate to model x_grid
-            y_interp = np.interp(x_grid, x_vals, y_norm)
-    
-            element_vec = [0] * len(elements)
-            element_vec[element_to_idx[element]] = 1
-    
+        # Parameters ticked as fixed keep their current values during the search and the fit.
+        fixed = {}
+        for name, fix_var, value_var in (("Al", self.A_l_fix, self.A_l_vars), ("Au", self.A_u_fix, self.A_u_vars),
+                                          ("Bl", self.B_l_fix, self.B_l_vars), ("Bu", self.B_u_fix, self.B_u_vars)):
+            if fix_var[fit].get():
+                fixed[name] = value_var[fit].get()
+        x = self.data['x'].to_numpy()
+        y = (self.data['y'] / self.data['bunches']).to_numpy()
+        yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
+        self._auto_queue = queue.Queue()
+        self._show_auto_text(f"Auto start for fit {fit} (I = {I:g}, J = {J_l:g} -> {J_u:g})...\n")
+
+        def worker():
             try:
-                mass_int = int(mass_number)
-            except ValueError:
-                mass_int = hash(mass_number) % 10000
-    
-            features = [mass_int] + element_vec + list(y_interp)
-    
-            # Predict
-            pred = model.predict([features])[0]  # [A_l, A_u, B_l, B_u, centroid]
-    
-            fit = self.selected_fit
-            self.A_l_vars[fit].set(pred[0])
-            self.A_u_vars[fit].set(pred[1])
-            self.B_l_vars[fit].set(pred[2])
-            self.B_u_vars[fit].set(pred[3])
-            self.df_vars[fit].set(pred[4])
-    
-            messagebox.showinfo("ML Estimate Applied",
-                                f"Estimated parameters applied for {element}-{mass_number} (fit {fit}).")
-    
-        except Exception as e:
-            messagebox.showerror("ML Error", f"Failed to estimate parameters: {e}")
+                solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed,
+                                                progress=lambda m: self._auto_queue.put(("progress", m)))
+                self._auto_queue.put(("done", solutions))
+            except Exception as e:
+                self._auto_queue.put(("error", e))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self._poll_auto_start, fit)
+
+    def _poll_auto_start(self, fit):
+        try:
+            while True:
+                kind, payload = self._auto_queue.get_nowait()
+                if kind == "progress":
+                    self._show_auto_text(payload + "\n", append=True)
+                elif kind == "error":
+                    self._show_auto_text(f"Auto start failed: {payload}\n", append=True)
+                    messagebox.showerror("Auto start", f"Auto start failed:\n{payload}")
+                    return
+                else:
+                    self._apply_auto_solutions(fit, payload)
+                    return
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_auto_start, fit)
+
+    def _show_auto_text(self, text, append=False):
+        self.fit_results_box.config(state='normal')
+        if not append:
+            self.fit_results_box.delete(1.0, tk.END)
+        self.fit_results_box.insert(tk.END, text)
+        self.fit_results_box.see(tk.END)
+        self.fit_results_box.config(state='disabled')
+
+    def _apply_auto_solutions(self, fit, solutions):
+        """Put the best solution into the sliders and list the alternatives."""
+        best = solutions[0]
+        v = best.values
+        self.A_l_vars[fit].set(round(v["Al"], 3))
+        self.A_u_vars[fit].set(round(v["Au"], 3))
+        self.B_l_vars[fit].set(round(v["Bl"], 3))
+        self.B_u_vars[fit].set(round(v["Bu"], 3))
+        self.df_vars[fit].set(round(v["centroid"], 3))
+        lines = ["---- Auto start (Racah intensities) ----",
+                 " #   chi2/ndf     A_l     A_u      B_l     B_u  centroid"]
+        for i, s in enumerate(solutions, 1):
+            sv = s.values
+            lines.append(f"{i:2d} {s.redchi:9.2f} {sv['Al']:7.1f} {sv['Au']:7.1f} {sv['Bl']:8.1f} {sv['Bu']:7.1f} {sv['centroid']:8.1f}")
+        if len(solutions) > 1 and solutions[1].chisqr - best.chisqr < 25:
+            lines.append("Warning: solution 2 fits almost as well. Check both before trusting the result.")
+        lines.append("Solution 1 loaded into the fit. Press 'Fit Peaks' to refine.")
+        self._show_auto_text("\n".join(lines) + "\n")
+        if self.fits[fit]["estimate_visible"]:
+            self._update_estimate(fit)

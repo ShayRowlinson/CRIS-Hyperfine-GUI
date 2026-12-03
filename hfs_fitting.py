@@ -41,7 +41,7 @@ def build_hfs(params, fit_num=1):
     ``params`` uses the keys produced by ``Fitting._collect_fit_params``:
     I, J_l, J_u, A_l, A_u, B_l, B_u, df, scale, FWHMg, FWHMl, racah.
     """
-    return satlas2.HFS(
+    model = satlas2.HFS(
         I=params["I"],
         J=[params["J_l"], params["J_u"]],
         A=[params["A_l"], params["A_u"]],
@@ -54,6 +54,27 @@ def build_hfs(params, fit_num=1):
         racah=bool(params.get("racah", False)),
         name=model_name(fit_num),
     )
+    model._spins = (float(params["I"]), (float(params["J_l"]), float(params["J_u"])))
+    return model
+
+
+def unused_couplings(hfs):
+    """Names of A, B, C parameters that have no effect for this model's I and J."""
+    return getattr(hfs, "_unused_couplings", None) or _unused_from_spins(hfs)
+
+
+def _unused_from_spins(hfs):
+    I, (J_l, J_u) = hfs._spins
+    unused = set()
+    for level, J in (("l", J_l), ("u", J_u)):
+        if I < 1.5 or J < 1.5:
+            unused.add("C" + level)
+        if I < 1 or J < 1:
+            unused.add("B" + level)
+        if I == 0 or J == 0:
+            unused.add("A" + level)
+    hfs._unused_couplings = unused
+    return unused
 
 
 def apply_constraints(hfs, fit_num, fix=None, A_ratio=None, B_ratio=None):
@@ -64,7 +85,9 @@ def apply_constraints(hfs, fit_num, fix=None, A_ratio=None, B_ratio=None):
     """
     fix = fix or {}
     vary = {
-        "scale": True,
+        # Without Racah intensities every line has its own amplitude, so a free scale
+        # would be degenerate with them (SATLAS2 fixes it; keep it that way).
+        "scale": bool(getattr(hfs, "use_racah", True)),
         "centroid": True,
         "Al": not fix.get("Al", False),
         "Au": not fix.get("Au", False),
@@ -75,6 +98,10 @@ def apply_constraints(hfs, fit_num, fix=None, A_ratio=None, B_ratio=None):
     }
     for name, value in vary.items():
         if name in hfs.params:
+            # SATLAS2 fixes couplings that cannot affect the spectrum (e.g. B for J = 1/2).
+            # Never free those again: a parameter with no effect makes the uncertainties fail.
+            if name in ("Al", "Au", "Bl", "Bu", "Cl", "Cu") and name in unused_couplings(hfs):
+                value = False
             hfs.params[name].vary = value
 
     for upper, lower, ratio in (("Au", "Al", A_ratio), ("Bu", "Bl", B_ratio)):
