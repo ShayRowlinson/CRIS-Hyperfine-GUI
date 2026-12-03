@@ -35,12 +35,48 @@ def full_param_name(fit_num, param, source_name=SOURCE_NAME):
     return f"{source_name}___{model_name(fit_num)}___{param}"
 
 
+INTENSITY_MODES = ("racah", "saturation", "free")
+PEAK_SHAPES = ("voigt", "skewvoigt")
+SATURATION_MAX = 30.0
+
+
+def intensity_mode(params):
+    """'racah', 'saturation' or 'free' from a parameter dict (older dicts only have 'racah')."""
+    mode = params.get("intensities")
+    if mode is None:
+        mode = "racah" if params.get("racah", False) else "free"
+    if mode not in INTENSITY_MODES:
+        raise ValueError(f"Unknown intensity model {mode!r}; use one of {INTENSITY_MODES}")
+    return mode
+
+
 def build_hfs(params, fit_num=1):
     """Create a satlas2.HFS model from a GUI-style parameter dict.
 
     ``params`` uses the keys produced by ``Fitting._collect_fit_params``:
     I, J_l, J_u, A_l, A_u, B_l, B_u, df, scale, FWHMg, FWHMl, racah.
+
+    Optional line-shape keys:
+      intensities: 'racah' (Racah intensities), 'saturation' (Racah intensities
+          bent towards the saturated limit by one free parameter, SATLAS2's
+          saturation model) or 'free' (one free amplitude per line).
+          Defaults to 'racah' if params['racah'] is true, else 'free'.
+      saturation: starting value of the saturation parameter (default 1).
+      peak: 'voigt' (default) or 'skewvoigt' (asymmetric tail).
+      skew: starting skew for 'skewvoigt' (default 0; negative = tail to low frequency).
+      sidepeaks: number of side peaks per line (default 0, none).
+      sidepeak_offset, sidepeak_poisson: their offset in MHz and Poisson factor.
     """
+    mode = intensity_mode(params)
+    peak = params.get("peak", "voigt")
+    if peak not in PEAK_SHAPES:
+        raise ValueError(f"Unknown peak shape {peak!r}; use one of {PEAK_SHAPES}")
+    extra = {}
+    if peak == "skewvoigt":
+        extra["peak_kwargs"] = {"skew": {"value": float(params.get("skew", 0.0)), "min": -20, "max": 20}}
+    if int(params.get("sidepeaks", 0) or 0) > 0:
+        extra.update(N=int(params["sidepeaks"]), offset=float(params.get("sidepeak_offset", -30.0)),
+                     poisson=float(params.get("sidepeak_poisson", 0.2)))
     model = satlas2.HFS(
         I=params["I"],
         J=[params["J_l"], params["J_u"]],
@@ -51,9 +87,17 @@ def build_hfs(params, fit_num=1):
         fwhmg=params["FWHMg"],
         fwhml=params["FWHMl"],
         scale=params["scale"],
-        racah=bool(params.get("racah", False)),
+        racah=mode == "racah",
+        use_saturation=mode == "saturation",
+        saturation=float(params.get("saturation", 1.0)) if mode == "saturation" else 0.0,
+        peak=peak,
         name=model_name(fit_num),
+        **extra,
     )
+    if mode == "saturation":
+        # Above about 30 the lines are fully saturated and the spectrum stops changing. Without
+        # this bound the fit can drift along that flat direction and the uncertainties fail.
+        model.params["Saturation"].max = SATURATION_MAX
     model._spins = (float(params["I"]), (float(params["J_l"]), float(params["J_u"])))
     return model
 
@@ -87,7 +131,7 @@ def apply_constraints(hfs, fit_num, fix=None, A_ratio=None, B_ratio=None):
     vary = {
         # Without Racah intensities every line has its own amplitude, so a free scale
         # would be degenerate with them (SATLAS2 fixes it; keep it that way).
-        "scale": bool(getattr(hfs, "use_racah", True)),
+        "scale": bool(getattr(hfs, "use_racah", True) or getattr(hfs, "use_saturation", False)),
         "centroid": True,
         "Al": not fix.get("Al", False),
         "Au": not fix.get("Au", False),
@@ -147,3 +191,52 @@ def fit_spectrum(x, y, yerr, models, background, quiet=True):
 def uncertainties_estimated(report):
     """False when SATLAS2 says the uncertainties could not be estimated."""
     return "uncertainties could not be estimated" not in report
+
+
+def fit_statistics(fitter):
+    """chi-square, reduced chi-square, AIC, BIC and degrees of freedom of the last fit."""
+    r = fitter.result
+    return {"chisqr": float(r.chisqr), "redchi": float(r.redchi), "aic": float(r.aic),
+            "bic": float(r.bic), "nfree": int(r.nfree), "nvarys": int(r.nvarys)}
+
+
+# Line-shape variants compared by compare_lineshapes: (label, overrides of the parameter dict).
+DEFAULT_VARIANTS = (
+    ("Racah, Voigt", {"intensities": "racah", "peak": "voigt", "sidepeaks": 0}),
+    ("Saturation, Voigt", {"intensities": "saturation", "peak": "voigt", "sidepeaks": 0}),
+    ("Free amplitudes, Voigt", {"intensities": "free", "peak": "voigt", "sidepeaks": 0}),
+    ("Saturation, skewed Voigt", {"intensities": "saturation", "peak": "skewvoigt", "sidepeaks": 0}),
+    ("Saturation, Voigt + side peak", {"intensities": "saturation", "peak": "voigt", "sidepeaks": 1}),
+)
+
+
+def compare_lineshapes(x, y, yerr, params, fit_num=1, fix=None, A_ratio=None, B_ratio=None,
+                       variants=DEFAULT_VARIANTS):
+    """Fit the same starting values with several intensity models and peak shapes.
+
+    Returns a list of dicts (label, chisqr, redchi, aic, bic, nvarys, delta_aic, values, ok, error),
+    sorted by AIC. A model with an AIC lower by more than about 10 is strongly preferred; a
+    difference below 2 means the data can't tell the models apart, so keep the simpler one.
+    """
+    rows = []
+    for label, override in variants:
+        p = {**params, **override}
+        try:
+            hfs = build_hfs(p, fit_num)
+            apply_constraints(hfs, fit_num, fix=fix, A_ratio=A_ratio, B_ratio=B_ratio)
+            fitter, _, report = fit_spectrum(x, y, yerr, [hfs], p.get("background", 0.0))
+            stats = fit_statistics(fitter)
+            values = {k: float(hfs.params[k].value) for k in ("centroid", "Al", "Au", "Bl", "Bu")}
+            for extra in ("Saturation", "skew", "Offset", "Poisson"):
+                if extra in hfs.params:
+                    values[extra] = float(hfs.params[extra].value)
+            rows.append({"label": label, **stats, "values": values,
+                         "ok": uncertainties_estimated(report), "error": None})
+        except Exception as e:  # one failing variant should not stop the comparison
+            rows.append({"label": label, "chisqr": np.inf, "redchi": np.inf, "aic": np.inf, "bic": np.inf,
+                         "nvarys": 0, "values": {}, "ok": False, "error": str(e)})
+    rows.sort(key=lambda r: r["aic"])
+    best = rows[0]["aic"]
+    for r in rows:
+        r["delta_aic"] = r["aic"] - best
+    return rows
