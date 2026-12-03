@@ -347,6 +347,9 @@ def pattern_search(x, y, yerr, I, J_l, J_u, fixed=None, n_coarse=(61, 11), top=8
     return out, pattern, (peaks, heights)
 
 
+MIN_SCAN_POINTS = 20  # fewer distinct frequencies than this cannot hold a hyperfine pattern
+
+
 # ---------------------------------------------------------------- staged fits
 
 @dataclass
@@ -414,6 +417,10 @@ def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, 
     Returns solutions sorted by chi-square, best first, with duplicates removed.
     """
     x, y, yerr = (np.asarray(a, float) for a in (x, y, yerr))
+    n_freq = len(np.unique(np.round(x, 3)))
+    if n_freq < MIN_SCAN_POINTS:
+        raise RuntimeError(f"The file holds only {n_freq} distinct frequenc{'y' if n_freq == 1 else 'ies'}, "
+                           f"so it is not a frequency scan and has no hyperfine pattern to fit")
     if progress:
         progress("Searching line patterns...")
     try:

@@ -130,3 +130,10 @@ def test_scale_fixed_without_racah():
     params["racah"] = True
     hfs = hfs_fitting.apply_constraints(hfs_fitting.build_hfs(params), 1)
     assert hfs.params["scale"].vary
+
+
+def test_single_frequency_file_is_not_a_scan():
+    """Files such as In-115 runs 3633-3660 hold one frequency point: say so instead of searching."""
+    x = np.full(5, -1336.0)
+    with pytest.raises(RuntimeError, match="not a frequency scan"):
+        auto_start.auto_fit(x, np.ones(5), np.ones(5) * 0.1, 4.5, 1.5, 0.5)
