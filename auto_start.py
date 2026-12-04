@@ -347,6 +347,9 @@ def pattern_search(x, y, yerr, I, J_l, J_u, fixed=None, n_coarse=(61, 11), top=8
     return out, pattern, (peaks, heights)
 
 
+MIN_SCAN_POINTS = 20  # fewer distinct frequencies than this cannot hold a hyperfine pattern
+
+
 # ---------------------------------------------------------------- staged fits
 
 @dataclass
@@ -356,13 +359,15 @@ class Solution:
     values: dict
     uncertainties: dict
     uncertainties_ok: bool
-    racah: bool
+    intensities: str
     start: dict = field(default_factory=dict)
+    shape: dict = field(default_factory=dict)  # fitted line-shape parameters, e.g. {"Saturation": 2.1}
 
 
-def _params_dict(I, J_l, J_u, values, scale, fwhm, racah):
+def _params_dict(I, J_l, J_u, values, scale, fwhm, intensities, shape=None):
     return dict(I=I, J_l=J_l, J_u=J_u, A_l=values["Al"], A_u=values["Au"], B_l=values["Bl"], B_u=values["Bu"],
-                df=values["centroid"], scale=scale, FWHMg=fwhm, FWHMl=fwhm / 5, racah=racah)
+                df=values["centroid"], scale=scale, FWHMg=fwhm, FWHMl=fwhm / 5, intensities=intensities,
+                saturation=(shape or {}).get("Saturation", 1.0))
 
 
 def _bound(model, x):
@@ -370,16 +375,21 @@ def _bound(model, x):
     model.params["centroid"].max = float(np.max(x))
 
 
-def staged_fit(x, y, yerr, I, J_l, J_u, values, fixed=None, racah=True, fwhm=None, A_ratio=None):
-    """Fit from one candidate: stage 1 keeps A and B fixed, stage 2 frees them (unless in `fixed`)."""
+def staged_fit(x, y, yerr, I, J_l, J_u, values, fixed=None, intensities="racah", fwhm=None, A_ratio=None):
+    """Fit from one candidate: stage 1 keeps A and B fixed, stage 2 frees them (unless in `fixed`).
+
+    intensities: 'racah' or 'saturation' (see hfs_fitting.build_hfs). 'free' is allowed but
+    makes candidates hard to tell apart, because free amplitudes can absorb a wrong assignment.
+    """
     fixed = fixed or {}
     span = float(np.ptp(x))
     fwhm = fwhm or max(span / 100, 3 * float(np.median(np.diff(np.sort(x)))))
     background = float(np.percentile(y, 20))
     scale = float(max(np.max(y) - background, 1e-6))
     vals = dict(values)
+    shape = {}
     for stage in (1, 2):
-        model = hfs_fitting.build_hfs(_params_dict(I, J_l, J_u, vals, scale, fwhm, racah), 1)
+        model = hfs_fitting.build_hfs(_params_dict(I, J_l, J_u, vals, scale, fwhm, intensities, shape), 1)
         fix = {p: True for p in PARAMS} if stage == 1 else {p: (p in fixed) for p in PARAMS}
         hfs_fitting.apply_constraints(model, 1, fix=fix, A_ratio=None if stage == 1 else A_ratio)
         _bound(model, x)
@@ -389,19 +399,28 @@ def staged_fit(x, y, yerr, I, J_l, J_u, values, fixed=None, racah=True, fwhm=Non
         scale = float(p["scale"].value)
         fwhm = float(max(p["FWHMG"].value + p["FWHML"].value, 1.0))
         background = float(source.models[-1][1].params["p0"].value)
+        shape = {k: float(p[k].value) for k in ("Saturation",) if k in p}
     unc = {k: float(getattr(p[k], "unc", np.nan) or np.nan) for k in (*PARAMS, "centroid")}
     return Solution(float(fitter.result.redchi), float(fitter.result.chisqr), vals, unc,
-                    hfs_fitting.uncertainties_estimated(report), racah, dict(values))
+                    hfs_fitting.uncertainties_estimated(report), intensities, dict(values), shape)
 
 
-def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, A_ratio=None, exclude=None):
+def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, A_ratio=None, exclude=None,
+             intensities="racah"):
     """Search for starting values and fit the best candidates.
 
-    Fits use Racah intensities, which makes the line pattern decide between
-    candidates (with free amplitudes, very different solutions can fit equally well).
+    Fits use Racah intensities (or 'saturation', one extra parameter), which makes the line
+    pattern decide between candidates (with free amplitudes, very different solutions can fit
+    equally well). If the measured intensities lean towards saturation, a mirror solution can
+    fit better than the right one; a known A_ratio (A_u/A_l, e.g. from a reference isotope)
+    rules those out.
     Returns solutions sorted by chi-square, best first, with duplicates removed.
     """
     x, y, yerr = (np.asarray(a, float) for a in (x, y, yerr))
+    n_freq = len(np.unique(np.round(x, 3)))
+    if n_freq < MIN_SCAN_POINTS:
+        raise RuntimeError(f"The file holds only {n_freq} distinct frequenc{'y' if n_freq == 1 else 'ies'}, "
+                           f"so it is not a frequency scan and has no hyperfine pattern to fit")
     if progress:
         progress("Searching line patterns...")
     try:
@@ -415,7 +434,7 @@ def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, 
         if progress:
             progress(f"Fitting candidate {i + 1}/{len(candidates)}...")
         try:
-            solutions.append(staged_fit(x, y, yerr, I, J_l, J_u, cand.values, fixed=fixed, racah=True,
+            solutions.append(staged_fit(x, y, yerr, I, J_l, J_u, cand.values, fixed=fixed, intensities=intensities,
                                         A_ratio=A_ratio))
         except Exception:
             continue

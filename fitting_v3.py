@@ -10,7 +10,8 @@ Performs hyperfine structure fitting capabilities of the interactive GUI.
 User imports scan data in format exported from binning tab, and inputs starting parameters.
 Program exports saved results to /{Elemental Symbol}_Results/{Mass Number}
 Now with ismoeric fitting capability. Exports parameters of the currently selected fit.
-And with machine learning parameter estimation
+With Auto start for starting values, a choice of intensity model and peak shape,
+and a line-shape comparison by AIC.
 
 Author: Shay Rowlinson
 """
@@ -30,6 +31,8 @@ import queue
 import auto_start
 
 DEFAULT_J_L = 1.5
+INTENSITY_CHOICES = ("Racah", "Saturation", "Free")
+PEAK_CHOICES = {"Voigt": "voigt", "Skewed Voigt": "skewvoigt"}
 DEFAULT_J_U = 1.5
 
 class Fitting(ttk.Frame):
@@ -90,7 +93,11 @@ class Fitting(ttk.Frame):
         self.FWHMg_vars = {1: DoubleVar(value=100), 2: DoubleVar(value=100)}
         self.FWHMl_vars = {1: DoubleVar(value=100), 2: DoubleVar(value=100)}
         self.intensity_vars = {1: DoubleVar(value=1.0), 2: DoubleVar(value=1.0)}
-        self.racah_int = {1: BooleanVar(), 2: BooleanVar()}
+        # Line shape (per fit). Intensities: Racah, Saturation (Racah bent towards the saturated
+        # limit by one parameter) or Free (one amplitude per line, the behaviour of version 3.0).
+        self.intensity_mode = {1: StringVar(value="Free"), 2: StringVar(value="Free")}
+        self.peak_shape = {1: StringVar(value="Voigt"), 2: StringVar(value="Voigt")}
+        self.sidepeaks = {1: tk.IntVar(value=0), 2: tk.IntVar(value=0)}
         self.background_vars = {1: DoubleVar(value=0.0005), 2: DoubleVar(value=0.0005)}
         self.A_ratio = {1: None, 2: None}
         self.B_ratio = {1: None, 2: None}
@@ -173,7 +180,8 @@ class Fitting(ttk.Frame):
         ttk.Button(button_frame, text="Save fit parameters", command=self._save_fit_parameters).grid(row=0, column=3, padx=5)
         ttk.Button(button_frame, text="Expand Plot", command=self._expand_plot).grid(row=0, column=4, padx=5)
         ttk.Button(button_frame, text="Auto start", command=self._auto_start).grid(row=0, column=5, padx=5)
-        ttk.Button(button_frame, text="Clear Fit", command=self._clear_selected_fit).grid(row=0, column=6, padx=5)
+        ttk.Button(button_frame, text="Compare line shapes", command=self._compare_lineshapes).grid(row=0, column=6, padx=5)
+        ttk.Button(button_frame, text="Clear Fit", command=self._clear_selected_fit).grid(row=0, column=7, padx=5)
 
     def _render_param_widgets(self):
         """
@@ -199,7 +207,14 @@ class Fitting(ttk.Frame):
         self._add_param_slider(self.fitparam_frame, 6, "FWHM_g", self.FWHMg_vars[fit], from_=0, to=5000)
         self._add_param_slider(self.fitparam_frame, 7, "FWHM_l", self.FWHMl_vars[fit], from_=0, to=5000)
         self._add_param_slider(self.fitparam_frame, 9, "Background", self.background_vars[fit], from_=0, to=0.00001)
-        ttk.Checkbutton(self.fitparam_frame, text="Racah int.", variable=self.racah_int[fit]).grid(row=10, column=3)
+        ttk.Label(self.fitparam_frame, text="Intensities").grid(row=10, column=0, sticky="e")
+        ttk.Combobox(self.fitparam_frame, textvariable=self.intensity_mode[fit], values=INTENSITY_CHOICES,
+                     state="readonly", width=10).grid(row=10, column=1, columnspan=2, sticky="w")
+        ttk.Label(self.fitparam_frame, text="Peak").grid(row=11, column=0, sticky="e")
+        ttk.Combobox(self.fitparam_frame, textvariable=self.peak_shape[fit], values=tuple(PEAK_CHOICES),
+                     state="readonly", width=12).grid(row=11, column=1, columnspan=2, sticky="w")
+        ttk.Label(self.fitparam_frame, text="Side peaks").grid(row=11, column=3, sticky="e")
+        ttk.Spinbox(self.fitparam_frame, from_=0, to=3, textvariable=self.sidepeaks[fit], width=3).grid(row=11, column=4, sticky="w")
 
     def _add_param_slider(self, parent, row, label, var, fix_var=None, from_=-2000, to=2000):
         """Helper to add a label, slider, entry and (optionally) fix checkbox for a fit parameter."""
@@ -226,7 +241,8 @@ class Fitting(ttk.Frame):
             
             for var in [
                 self.df_vars[fit], self.scale_vars[fit], self.FWHMg_vars[fit], self.FWHMl_vars[fit],
-                self.intensity_vars[fit], self.background_vars[fit]
+                self.intensity_vars[fit], self.background_vars[fit],
+                self.intensity_mode[fit], self.peak_shape[fit], self.sidepeaks[fit]
             ]:
                 var.trace_add("write", lambda *args, fit=fit: self._slider_update_estimate(fit))
 
@@ -347,14 +363,7 @@ class Fitting(ttk.Frame):
         for fit_num in fits_to_run:
             params = self._collect_fit_params(fit_num)
             hfs = hfs_fitting.build_hfs(params, fit_num)
-            fix = {
-                'Al': bool(self.A_l_fix[fit_num].get()),
-                'Au': bool(self.A_u_fix[fit_num].get()),
-                'Bl': bool(self.B_l_fix[fit_num].get()),
-                'Bu': bool(self.B_u_fix[fit_num].get()),
-            }
-            A_ratio = self.A_ratio[fit_num] if self.Au_Al_fix[fit_num].get() else None
-            B_ratio = self.B_ratio[fit_num] if self.Bu_Bl_fix[fit_num].get() else None
+            fix, A_ratio, B_ratio = self._fit_inputs(fit_num)
             hfs_fitting.apply_constraints(hfs, fit_num, fix=fix, A_ratio=A_ratio, B_ratio=B_ratio)
             active_models[fit_num] = hfs
 
@@ -377,8 +386,10 @@ class Fitting(ttk.Frame):
         fit_x = np.linspace(x.min(), x.max(), 500)
         total_fitted_curve = datasource.evaluate(fit_x)
 
+        stats = hfs_fitting.fit_statistics(f)
         for fit_num in fits_to_run:
             self.fits[fit_num]["last_fit_hfs"] = active_models[fit_num] 
+            self.fits[fit_num]["fit_stats"] = stats
             self.fits[fit_num]["fit_curve"] = total_fitted_curve 
             self.fits[fit_num]["fit_x"] = fit_x
             self.fits[fit_num]["estimate_visible"] = False
@@ -402,7 +413,10 @@ class Fitting(ttk.Frame):
             "I": self.I_vars[fit_num].get(),
             "J_l": self.Jl_var.get(),
             "J_u": self.Ju_var.get(),
-            "racah": self.racah_int[fit_num].get(),
+            "intensities": self.intensity_mode[fit_num].get().lower(),
+            "racah": self.intensity_mode[fit_num].get() == "Racah",
+            "peak": PEAK_CHOICES[self.peak_shape[fit_num].get()],
+            "sidepeaks": self._sidepeak_count(fit_num),
             "intensity": self.intensity_vars[fit_num].get(),
             "background": self.background_vars[fit_num].get(),
         }
@@ -523,10 +537,17 @@ class Fitting(ttk.Frame):
             "B_u_err": safe_unc(fit_params["Bu"]),
             "centroid": centroid_param.value,
             "centroid_err": safe_unc(centroid_param),
+            # How the spectrum was modelled, so results from different line shapes can be told apart.
+            "intensities": self.intensity_mode[fit].get(),
+            "peak": self.peak_shape[fit].get(),
+            "sidepeaks": self._sidepeak_count(fit),
+            "redchi": (self.fits[fit].get("fit_stats") or {}).get("redchi", ""),
+            "aic": (self.fits[fit].get("fit_stats") or {}).get("aic", ""),
         }
         columns = [
             "scan", "I", "A_l", "A_l_err", "A_u", "A_u_err",
-            "B_l", "B_l_err", "B_u", "B_u_err", "centroid", "centroid_err"
+            "B_l", "B_l_err", "B_u", "B_u_err", "centroid", "centroid_err",
+            "intensities", "peak", "sidepeaks", "redchi", "aic"
         ]
         new_row = [param_dict[c] for c in columns]
         file_exists = os.path.exists(save_path)
@@ -627,12 +648,87 @@ class Fitting(ttk.Frame):
         self.fit_results_box.delete(1.0, tk.END)
         if hfs:
             self.fit_results_box.insert(tk.END, "---- Fit Results (fit {}) ----\n".format(fit))
+            stats = self.fits[fit].get("fit_stats")
+            if stats:
+                self.fit_results_box.insert(
+                    tk.END, f"chi2/ndf {stats['redchi']:.2f}   AIC {stats['aic']:.1f}   BIC {stats['bic']:.1f}\n")
             for k, p in hfs.params.items():
-                self.fit_results_box.insert(tk.END, f"{k:12s}: {p.value:.5g}\n")
+                if k.startswith("Amp") and not p.vary:
+                    continue  # amplitudes fixed by Racah or saturation add nothing to read
+                unc = getattr(p, "unc", None)
+                free = p.vary or bool(p.expr)
+                unc_text = f" +/- {unc:.3g}" if free and isinstance(unc, (int, float)) and np.isfinite(unc) else ""
+                self.fit_results_box.insert(tk.END, f"{k:12s}: {p.value:.5g}{unc_text}\n")
         else:
             self.fit_results_box.insert(tk.END, "No fit result for selected fit yet.")
         self.fit_results_box.config(state='disabled')
             
+    def _sidepeak_count(self, fit_num):
+        try:
+            return max(0, int(self.sidepeaks[fit_num].get()))
+        except (tk.TclError, ValueError):
+            return 0
+
+    def _fit_inputs(self, fit_num):
+        """Fixes and ratio locks of a fit, as hfs_fitting.apply_constraints takes them."""
+        fix = {
+            'Al': bool(self.A_l_fix[fit_num].get()),
+            'Au': bool(self.A_u_fix[fit_num].get()),
+            'Bl': bool(self.B_l_fix[fit_num].get()),
+            'Bu': bool(self.B_u_fix[fit_num].get()),
+        }
+        A_ratio = self.A_ratio[fit_num] if self.Au_Al_fix[fit_num].get() else None
+        B_ratio = self.B_ratio[fit_num] if self.Bu_Bl_fix[fit_num].get() else None
+        return fix, A_ratio, B_ratio
+
+    def _compare_lineshapes(self):
+        """Fit the selected fit with several intensity models and peak shapes, ranked by AIC."""
+        if self.data is None:
+            messagebox.showerror("No scan loaded", "Please import a scan CSV first.")
+            return
+        fit = self.selected_fit
+        params = self._collect_fit_params(fit)
+        fix, A_ratio, B_ratio = self._fit_inputs(fit)
+        x = self.data['x'].to_numpy()
+        y = (self.data['y'] / self.data['bunches']).to_numpy()
+        yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
+        self._compare_queue = queue.Queue()
+        self._show_auto_text(f"Comparing line shapes for fit {fit} from the current values...\n")
+
+        def worker():
+            try:
+                rows = hfs_fitting.compare_lineshapes(x, y, yerr, params, fit, fix=fix,
+                                                      A_ratio=A_ratio, B_ratio=B_ratio)
+                self._compare_queue.put(("done", rows))
+            except Exception as e:
+                self._compare_queue.put(("error", e))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, self._poll_compare)
+
+    def _poll_compare(self):
+        try:
+            kind, payload = self._compare_queue.get_nowait()
+        except queue.Empty:
+            self.after(100, self._poll_compare)
+            return
+        if kind == "error":
+            self._show_auto_text(f"Comparison failed: {payload}\n", append=True)
+            return
+        lines = ["---- Line shapes, best first (lower AIC is better) ----",
+                 "model                          chi2/ndf  dAIC  A_l     A_u"]
+        for r in payload:
+            if r["error"]:
+                lines.append(f"{r['label']:30s} failed: {r['error'][:40]}")
+                continue
+            v = r["values"]
+            flag = "" if r["ok"] else "  (no uncertainties)"
+            lines.append(f"{r['label']:30s} {r['redchi']:7.2f} {r['delta_aic']:6.1f} "
+                         f"{v['Al']:7.1f} {v['Au']:7.1f}{flag}")
+        lines.append("dAIC > 10: clearly worse. dAIC < 2: no real difference, so prefer the simpler model.")
+        lines.append("Set Intensities, Peak and Side peaks to the model you want, then press 'Fit Peaks'.")
+        self._show_auto_text("\n".join(lines) + "\n")
+
     def _auto_start(self):
         """Find starting values automatically for the selected fit, from I and J only, in the background."""
         if self.data is None:
@@ -650,15 +746,20 @@ class Fitting(ttk.Frame):
                                           ("Bl", self.B_l_fix, self.B_l_vars), ("Bu", self.B_u_fix, self.B_u_vars)):
             if fix_var[fit].get():
                 fixed[name] = value_var[fit].get()
+        # A locked A_u/A_l ratio (e.g. from a reference isotope) removes mirror solutions.
+        A_ratio = self.A_ratio[fit] if self.Au_Al_fix[fit].get() else None
+        intensities = "saturation" if self.intensity_mode[fit].get() == "Saturation" else "racah"
         x = self.data['x'].to_numpy()
         y = (self.data['y'] / self.data['bunches']).to_numpy()
         yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
         self._auto_queue = queue.Queue()
-        self._show_auto_text(f"Auto start for fit {fit} (I = {I:g}, J = {J_l:g} -> {J_u:g})...\n")
+        ratio_text = f", A_u/A_l = {A_ratio:.4f}" if A_ratio else ""
+        self._show_auto_text(f"Auto start for fit {fit} (I = {I:g}, J = {J_l:g} -> {J_u:g}{ratio_text})...\n")
 
         def worker():
             try:
-                solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed,
+                solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
+                                                intensities=intensities,
                                                 progress=lambda m: self._auto_queue.put(("progress", m)))
                 self._auto_queue.put(("done", solutions))
             except Exception as e:
@@ -701,13 +802,16 @@ class Fitting(ttk.Frame):
         self.B_l_vars[fit].set(round(v["Bl"], 3))
         self.B_u_vars[fit].set(round(v["Bu"], 3))
         self.df_vars[fit].set(round(v["centroid"], 3))
-        lines = ["---- Auto start (Racah intensities) ----",
+        lines = [f"---- Auto start ({best.intensities} intensities) ----",
                  " #   chi2/ndf     A_l     A_u      B_l     B_u  centroid"]
         for i, s in enumerate(solutions, 1):
             sv = s.values
             lines.append(f"{i:2d} {s.redchi:9.2f} {sv['Al']:7.1f} {sv['Au']:7.1f} {sv['Bl']:8.1f} {sv['Bu']:7.1f} {sv['centroid']:8.1f}")
         if len(solutions) > 1 and solutions[1].chisqr - best.chisqr < 25:
             lines.append("Warning: solution 2 fits almost as well. Check both before trusting the result.")
+        if not self.Au_Al_fix[fit].get():
+            lines.append("Tip: if A_u/A_l is known (e.g. from a reference isotope), set A_l and A_u, "
+                         "tick 'A_u/A_l Fix' and run Auto start again to rule out mirror solutions.")
         lines.append("Solution 1 loaded into the fit. Press 'Fit Peaks' to refine.")
         self._show_auto_text("\n".join(lines) + "\n")
         if self.fits[fit]["estimate_visible"]:

@@ -126,6 +126,25 @@ Auto start finds starting values for the selected fit from I and the two J value
 
 Auto start fits one state. For a spectrum with an isomer, run it for the ground state first, then set up fit 2 by hand.
 
+If A_u/A_l is known (for an isotope chain it is almost the same for every isotope), enter A_l and A_u of a known isotope,
+tick "A_u/A_l Fix" and then press Auto start. This rules out "mirror" solutions with a different A_u/A_l, which can fit
+nearly as well when the line intensities differ from the Racah values. On the In-115 scans of the 246.8 nm campaign it
+finds the right solution for all 43 complete scans with the ratio locked, against 38 without.
+
+### Intensities and line shape
+
+Each fit has three line-shape settings:
+
+- Intensities: Racah (relative line intensities fixed by angular momentum coupling), Saturation (Racah intensities bent
+  towards the saturated limit by one fitted parameter, which suits the high laser powers used in CRIS) or Free (one
+  amplitude per line, as in version 3.0).
+- Peak: Voigt, or Skewed Voigt for an asymmetric tail.
+- Side peaks: 0 to 3 extra copies of every line at a fitted offset, with Poisson weights.
+
+"Compare line shapes" fits the selected fit from its current values with five combinations and ranks them by AIC (lower
+is better). A difference above about 10 is clear; below 2 the data cannot tell the models apart, so keep the simpler one.
+The saved parameters record the model used, chi2/ndf and AIC.
+
 -----------------------------------------------------------------------------------------------------------------------------------
 
 For moment extraction:
