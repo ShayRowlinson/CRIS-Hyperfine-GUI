@@ -31,9 +31,15 @@ def make_job(**config_changes):
 
 @pytest.fixture(scope="module")
 def binned():
-    """Binned with the version 3.0 noise cut, the way the reference file was made."""
+    """Binned with the version 3.0 noise cut and bin-width factor, the way the reference file was made."""
     import binning_pipeline as bp
-    b, _, D, provenance = bp.bin_scans([make_job()])
+    from Dopplershift_analysis import Dopplershift_data
+    exact = Dopplershift_data.mhz_to_cm
+    Dopplershift_data.mhz_to_cm = 0.0000334  # factor used up to version 3.0
+    try:
+        b, _, D, provenance = bp.bin_scans([make_job()])
+    finally:
+        Dopplershift_data.mhz_to_cm = exact
     return D, b.reset_index(drop=True), provenance
 
 
@@ -56,6 +62,37 @@ def test_binning_matches_reference(binned, reference):
     # One bunch can land in a neighbouring bin through rounding at a bin edge.
     assert b["bunches"].sum() == reference["bunches"].sum()
     assert np.abs(b["bunches"].to_numpy() - reference["bunches"].to_numpy()).max() <= 1
+
+
+def test_exact_bin_width(binned):
+    """Bins are now exactly the width asked for; the counts are unchanged."""
+    import binning_pipeline as bp
+    b, _, _, prov = bp.bin_scans([make_job()])
+    _, _, legacy_prov = binned
+    assert prov["total_counts"] == legacy_prov["total_counts"]
+    # bins 0.13 % narrower than before, so the same span holds at least as many
+    assert len(b) >= 396
+
+
+def test_raw_folder_untouched():
+    """Binning reads the scan folder but never writes into it."""
+    import binning_pipeline as bp
+    folder = os.path.join(DATA, "scan_3596")
+    before = sorted(os.listdir(folder))
+    bp.bin_scans([make_job()])
+    assert sorted(os.listdir(folder)) == before
+
+
+def test_wavemeter_correction_reference_check():
+    """Scan 3596's reference reads the Rb D1 line, so the D2 value is refused with a clear message."""
+    import binning_pipeline as bp
+    with pytest.raises(ValueError, match="from the reference wavenumber"):
+        bp.bin_scans([make_job(wavemeter_correction=True)])
+    b, _, _, prov = bp.bin_scans([make_job(wavemeter_correction=True, reference_wavenumber=12578.84851)])
+    corr = prov["scans"][0]["wavemeter_correction"]
+    assert corr["mean_correction_MHz"] == pytest.approx(10.2, abs=1)
+    assert corr["spread_MHz"] < 20     # reference stayed locked through the scan
+    assert prov["config"]["wavemeter_correction"] is True
 
 
 def test_veto_mode_on_quiet_scan(binned):

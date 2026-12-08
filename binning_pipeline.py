@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass, field, fields
 import numpy as np
 import pandas as pd
 
-from Dopplershift_analysis import Dopplershift_data
+from Dopplershift_analysis import CM_TO_MHZ, Dopplershift_data
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -30,6 +30,10 @@ PIPELINE_VERSION = "3.1-dev"
 # so bunches from different scans can never be counted as one.
 BUNCH_OFFSET = 10**12
 NOISE_MODES = ("veto", "bunch", "legacy")
+
+# Reference lasers on the wavemeter (vacuum wavenumbers, cm^-1).
+# 87Rb D2 5s 2S1/2 F=2 -> 5p 2P3/2 F'=3 is 384.228115203 THz (Steck, Rubidium 87 D Line Data).
+RB87_D2_F2_F3 = 12816.47036
 
 
 @dataclass
@@ -47,6 +51,16 @@ class ExperimentConfig:
     tof_auto: bool = True
     tof_lower: float = 0.0                     # us, used when tof_auto is False
     tof_upper: float = 30.0
+    # Wavemeter reference correction. The reference laser (eg. a diode locked to a
+    # rubidium line) is read on reference_channel. Its mean offset from
+    # reference_wavenumber over the scan is subtracted from the spectroscopy channel
+    # before the harmonic is applied. (One value per scan: correcting reading by
+    # reading only adds the wavemeter's reading noise, and made the fits worse.)
+    wavemeter_correction: bool = False
+    reference_channel: str = "wavenumber_2"
+    reference_wavenumber: float = RB87_D2_F2_F3          # cm^-1
+    reference_max_offset_MHz: float = 300.0   # larger offsets mean the wrong reference value or channel
+    reference_max_spread_MHz: float = 20.0    # larger spread within a scan means the lock was lost
 
     def validate(self):
         if self.noise_mode not in NOISE_MODES:
@@ -57,6 +71,8 @@ class ExperimentConfig:
             raise ValueError("bin size must be positive")
         if not self.tof_auto and self.tof_upper <= self.tof_lower:
             raise ValueError("TOF gate upper edge must be above the lower edge")
+        if self.wavemeter_correction and self.reference_channel == self.wavenumber_channel:
+            raise ValueError("The reference channel must differ from the spectroscopy channel")
         return self
 
 
@@ -129,6 +145,7 @@ def process_scan(job, scan_index=1):
     cfg = job.config.validate()
     D = _make_D(job, scan_index)
     data = D.extract_raw_data(devices_to_read=D._devices, path=D._PATH)
+    data, correction = apply_reference_correction(data, cfg)
     n_raw_signal = int((data["channel"] == D._signal_ch).sum())
     data = D.AdvCutNoise(data, threshold=cfg.noise_threshold, mode=cfg.noise_mode)
     data = D.gate_tof(data, manual=False if cfg.tof_auto else [cfg.tof_lower, cfg.tof_upper])
@@ -145,7 +162,51 @@ def process_scan(job, scan_index=1):
         "signal_counts_after_cuts": int((data["delta_t"] > 0).sum()),
         "bunches_after_cuts": int(data["bunch_no"].nunique()),
     }
+    if correction is not None:
+        info["wavemeter_correction"] = correction
     return data, D, info
+
+
+def apply_reference_correction(data, cfg):
+    """Correct the spectroscopy channel for wavemeter drift using the reference laser.
+
+    correction = mean over the scan of (reference reading - known reference
+    wavenumber), subtracted from cfg.wavenumber_channel. Returns (data, summary), with
+    summary None when the correction is switched off. Raises ValueError when the
+    reference is missing, far from its known value, or jumps within the scan.
+    """
+    if not cfg.wavemeter_correction:
+        return data, None
+    ref, spec = cfg.reference_channel, cfg.wavenumber_channel
+    for ch in (ref, spec):
+        if ch not in data.columns:
+            raise ValueError(f"Wavemeter channel '{ch}' is not in this scan")
+    reading = data[ref].to_numpy(dtype=float)
+    good = np.isfinite(reading) & (reading > 0)
+    if not good.any():
+        raise ValueError(f"The reference channel '{ref}' has no readings in this scan")
+    offset = reading[good] - cfg.reference_wavenumber
+    mean_MHz = float(np.mean(offset)) * CM_TO_MHZ
+    spread_MHz = float(np.ptp(offset)) * CM_TO_MHZ
+    if abs(mean_MHz) > cfg.reference_max_offset_MHz:
+        raise ValueError(
+            f"The reference channel '{ref}' reads {np.mean(reading[good]):.5f} cm-1, "
+            f"{mean_MHz:.0f} MHz from the reference wavenumber {cfg.reference_wavenumber:.5f} cm-1. "
+            "Check the reference wavenumber and channel in the experiment settings.")
+    if spread_MHz > cfg.reference_max_spread_MHz:
+        raise ValueError(
+            f"The reference laser moved by {spread_MHz:.1f} MHz during this scan "
+            f"(limit {cfg.reference_max_spread_MHz:g} MHz), so it probably lost its lock. "
+            "Check this scan before binning it with the correction.")
+    data = data.copy()
+    data[spec] = data[spec].to_numpy(dtype=float) - float(np.mean(offset))
+    summary = {
+        "reference_channel": ref,
+        "reference_wavenumber": cfg.reference_wavenumber,
+        "mean_correction_MHz": round(mean_MHz, 3),
+        "spread_MHz": round(spread_MHz, 3),
+    }
+    return data, summary
 
 
 def check_compatible(jobs):

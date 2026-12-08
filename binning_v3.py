@@ -28,6 +28,7 @@ matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from dataclasses import replace
 import binning_pipeline as bp
+from Dopplershift_analysis import CM_TO_MHZ
 
 NOISE_MODE_LABELS = {
     "Veto coincident count": "veto",
@@ -130,6 +131,7 @@ class Binning(ttk.Frame):
         bin_size_entry.grid(row=3, column=1, sticky='w', pady=3)
         
         bin_selected_btn = ttk.Button(param_frame, text="Bin Current Scan", command=self.bin_current_scan)
+        self._run_buttons = [bin_selected_btn]
         bin_selected_btn.grid(row=0, column=7, padx=(16,0), sticky="ew")
         
         self.show_spectra_only = tk.BooleanVar(value=False)
@@ -264,6 +266,7 @@ class Binning(ttk.Frame):
         # Bin all scan
         binall_btn = ttk.Button(bottom_frame, text="Bin All", command=self.run_binning_thread)
         binall_btn.grid(row=0, column=3, sticky="w", padx=(0, 8))
+        self._run_buttons.append(binall_btn)
 
         # Export CSVs
         self.export_button = ttk.Button(
@@ -372,15 +375,20 @@ class Binning(ttk.Frame):
 
     def set_running_state(self, running=True):
         """
-        Enable or disable the export button depending on whether a process is running.
+        Enable or disable the bin and export buttons depending on whether a process is running.
         """
+        self._running = running
         state = 'disabled' if running else 'normal'
+        for button in getattr(self, "_run_buttons", []):
+            button.config(state=state)
         self.export_button.config(state=state if running else ('normal' if self.binned_data is not None else 'disabled'))
 
     def run_binning_thread(self):
         """
         Start binning in a background thread so the GUI doesn't freeze.
         """
+        if getattr(self, "_running", False):
+            return
         if not self.scan_queue:
             self.set_status("No scans in queue to bin.")
             return
@@ -392,6 +400,8 @@ class Binning(ttk.Frame):
         """
         Bin only the scan currently selected in the folder field, in the background.
         """
+        if getattr(self, "_running", False):
+            return
         try:
             job = self._job_from_fields()
         except Exception as e:
@@ -490,10 +500,11 @@ class Binning(ttk.Frame):
         plt.setp(ax_top.get_xticklabels(), visible=False)
         plt.setp(ax_left.get_yticklabels(), visible=False)
     
-        if 'delta_t' in data.columns and 'wavenumber_1' in data.columns:
-            valid = (data['delta_t'] > 1) & (data['wavenumber_1'].notna())
-            freq = data.loc[valid, 'wavenumber_1'] * 29979.2458
-            transition_frequency = D._transition_wavenumber * 29979.2458
+        wn = D._wn_channel  # holds the Doppler-shifted wavenumber after binning
+        if 'delta_t' in data.columns and wn in data.columns:
+            valid = (data['delta_t'] > 1) & (data[wn].notna())
+            freq = data.loc[valid, wn] * CM_TO_MHZ
+            transition_frequency = D._transition_wavenumber * CM_TO_MHZ
             rel_freq = freq - transition_frequency
             time = data.loc[valid, 'delta_t']
         else:

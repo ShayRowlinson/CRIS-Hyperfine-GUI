@@ -5,12 +5,13 @@ auto_start.py
 Automatic starting values for hyperfine fits, without any user guesses.
 
 1. Find the peaks in the binned spectrum.
-2. For a grid of A and B values (lower and upper level), predict where every
-   hyperfine line falls and how strong it is (Racah intensities). Line up the
-   pattern with the strongest observed peaks to get candidate centroids, and score
-   how well each candidate explains the observed peaks.
-3. Refine the best candidates on a finer grid.
-4. Fit the best candidates with SATLAS2 in stages (first only centroid, widths and
+2. Line positions are linear in (centroid, A_l, A_u, B_l, B_u). Assign the
+   strongest observed peaks to predicted lines in every possible way; each
+   assignment gives one exact set of values, scored against all peaks
+   (assignment_search). A known A_u/A_l ratio removes one unknown.
+   When there are too few clear peaks for that, a grid search over A and B is
+   used instead (pattern_search).
+3. Fit the best candidates with SATLAS2 in stages (first only centroid, widths and
    scale; then A and B), and rank the fits by chi-square.
 
 Returning several ranked solutions, not one, lets the user see when a spectrum is
@@ -427,8 +428,14 @@ def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, 
         candidates, pattern, _ = assignment_search(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
                                                    exclude=exclude)
     except RuntimeError:
-        # Too few clear peaks for an exact assignment: fall back to the grid search.
+        if exclude is not None and len(exclude):
+            raise  # the grid search cannot leave out another state's lines
+        # Too few clear peaks for an exact assignment: fall back to the grid search,
+        # keeping a known A_u/A_l ratio.
         candidates, pattern, _ = pattern_search(x, y, yerr, I, J_l, J_u, fixed=fixed)
+        if A_ratio is not None:
+            for cand in candidates:
+                cand.values["Au"] = A_ratio * cand.values["Al"]
     solutions = []
     for i, cand in enumerate(candidates):
         if progress:

@@ -188,6 +188,11 @@ def fit_spectrum(x, y, yerr, models, background, quiet=True):
     return fitter, source, report
 
 
+def fitted_background(source):
+    """The constant background of a source after fitting."""
+    return float(dict(source.models)[BACKGROUND_NAME].params["p0"].value)
+
+
 def uncertainties_estimated(report):
     """False when SATLAS2 says the uncertainties could not be estimated."""
     return "uncertainties could not be estimated" not in report

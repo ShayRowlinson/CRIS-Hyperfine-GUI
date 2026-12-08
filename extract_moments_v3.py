@@ -21,6 +21,13 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import numpy as np
 
+from moments import compute_moments
+
+# Data folders (References, Elements, <Element>_Results) live next to the code,
+# whatever folder the program is started from.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 class Moments(ttk.Frame):
     """
     Tab for extracting nuclear moments (μ, Q) from fitted hyperfine parameters, using a reference isotope.
@@ -185,7 +192,7 @@ class Moments(ttk.Frame):
         if not elem or not mass:
             messagebox.showerror("Missing Input", "Enter both element and mass number for reference isotope.")
             return
-        path = os.path.join(".", "References", f"{elem}_{mass}.csv")
+        path = os.path.join(BASE_DIR, "References", f"{elem}_{mass}.csv")
         try:
             df = pd.read_csv(path)
             row = df.iloc[0]
@@ -228,7 +235,7 @@ class Moments(ttk.Frame):
             messagebox.showerror("Missing Input", "Enter element, mass, and scan number for target scan.")
             return
         # Load scan fit parameters
-        path = os.path.join(".", f"{elem.capitalize()}_Results", str(mass), "Saved_Parameters.csv")
+        path = os.path.join(BASE_DIR, f"{elem.capitalize()}_Results", str(mass), "Saved_Parameters.csv")
         try:
             df = pd.read_csv(path)
             required_cols = ["scan", "A_l", "A_u", "B_l", "B_u"]
@@ -300,22 +307,27 @@ class Moments(ttk.Frame):
             B_u = self.scan_data["B_u"]
             I   = float(self.I_scan) if self.I_scan is not None else None
         
-            # Guards
-            if None in (I, I_ref) or A_l_ref.n == 0 or A_u_ref.n == 0 or B_l_ref.n == 0 or B_u_ref.n == 0:
-                raise ValueError("Missing spin or zero reference constants prevent moment calculation.")
-        
-            mu_l = (A_l * I * mu_ref) / (A_l_ref * I_ref)
-            mu_u = (A_u * I * mu_ref) / (A_u_ref * I_ref)
-            Q_l  = (B_l * Q_ref) / B_l_ref
-            Q_u  = (B_u * Q_ref) / B_u_ref
-        
-            self.mu_l_var.set(f"{mu_l.n:.6g}"); self.mu_l_err_var.set(f"{mu_l.s:.3g}")
-            self.mu_u_var.set(f"{mu_u.n:.6g}"); self.mu_u_err_var.set(f"{mu_u.s:.3g}")
-            self.Q_l_var.set(f"{Q_l.n:.6g}");   self.Q_l_err_var.set(f"{Q_l.s:.3g}")
-            self.Q_u_var.set(f"{Q_u.n:.6g}");   self.Q_u_err_var.set(f"{Q_u.s:.3g}")
-        
+            if I is None or I_ref is None:
+                raise ValueError("Missing nuclear spin for the reference or the target isotope.")
+
+            moments = compute_moments(
+                I, I_ref, mu_ref, Q_ref,
+                dict(A_l_ref=A_l_ref, A_u_ref=A_u_ref, B_l_ref=B_l_ref, B_u_ref=B_u_ref),
+                dict(A_l=A_l, A_u=A_u, B_l=B_l, B_u=B_u),
+            )
+            # A moment with a zero reference constant cannot be worked out: show n/a.
+            for key, var, err_var in (("mu_l", self.mu_l_var, self.mu_l_err_var),
+                                      ("mu_u", self.mu_u_var, self.mu_u_err_var),
+                                      ("Q_l", self.Q_l_var, self.Q_l_err_var),
+                                      ("Q_u", self.Q_u_var, self.Q_u_err_var)):
+                m = moments[key]
+                if m is None:
+                    var.set("n/a"); err_var.set("n/a")
+                else:
+                    var.set(f"{m.n:.6g}"); err_var.set(f"{m.s:.3g}")
+
             # Stash for exporter
-            self._last_moments = dict(mu_l=mu_l, mu_u=mu_u, Q_l=Q_l, Q_u=Q_u)
+            self._last_moments = moments
     
         except Exception as e:
             for v in (self.mu_l_var, self.mu_u_var, self.Q_l_var, self.Q_u_var,
@@ -329,7 +341,7 @@ class Moments(ttk.Frame):
         Extract nuclear spin I for the isotope from Elements/{Element}.csv for given mass number.
         """
         # Load from ./Elements/{Element}.csv, get I for mass number
-        path = os.path.join(".", "Elements", f"{elem.capitalize()}.csv")
+        path = os.path.join(BASE_DIR, "Elements", f"{elem.capitalize()}.csv")
         df = pd.read_csv(path)
         match = df[df['Mass'] == int(mass)]
         if match.empty:
@@ -370,24 +382,19 @@ class Moments(ttk.Frame):
                 messagebox.showerror("No moments", "Calculate moments before exporting.")
                 return
     
-            root_dir = os.path.dirname(os.path.abspath(__file__))
-            save_dir = os.path.join(root_dir, f"{elem.capitalize()}_Results", str(mass))
+            save_dir = os.path.join(BASE_DIR, f"{elem.capitalize()}_Results", str(mass))
             os.makedirs(save_dir, exist_ok=True)
             save_path = os.path.join(save_dir, "Saved_moments.csv")
     
-            # Prepare row
+            # Prepare row (a moment that could not be calculated is left blank)
             row = {
                 "scan": self.current_scan_number,
                 "I": str(self.I_scan) if self.I_scan is not None else "",
-                "mu_l": f"{self._last_moments['mu_l'].n:.12g}",
-                "mu_l_err": f"{self._last_moments['mu_l'].s:.12g}",
-                "mu_u": f"{self._last_moments['mu_u'].n:.12g}",
-                "mu_u_err": f"{self._last_moments['mu_u'].s:.12g}",
-                "Q_l": f"{self._last_moments['Q_l'].n:.12g}",
-                "Q_l_err": f"{self._last_moments['Q_l'].s:.12g}",
-                "Q_u": f"{self._last_moments['Q_u'].n:.12g}",
-                "Q_u_err": f"{self._last_moments['Q_u'].s:.12g}",
             }
+            for key in ("mu_l", "mu_u", "Q_l", "Q_u"):
+                m = self._last_moments.get(key)
+                row[key] = "" if m is None else f"{m.n:.12g}"
+                row[f"{key}_err"] = "" if m is None else f"{m.s:.12g}"
             cols = ["scan","I","mu_l","mu_l_err","mu_u","mu_u_err","Q_l","Q_l_err","Q_u","Q_u_err"]
     
             import pandas as pd
@@ -421,8 +428,7 @@ class Moments(ttk.Frame):
             return
     
         # Find ./<Element>_Results/<mass>/Saved_moments.csv
-        root_dir = os.path.dirname(os.path.abspath(__file__))
-        elem_dir = os.path.join(root_dir, f"{element.capitalize()}_Results")
+        elem_dir = os.path.join(BASE_DIR, f"{element.capitalize()}_Results")
         if not os.path.exists(elem_dir):
             messagebox.showerror("Not found", f"No results directory for {element}")
             return
@@ -468,10 +474,10 @@ class Moments(ttk.Frame):
         ax_q = self.moments_fig.add_subplot(1, 2, 2)
         
         # Plot mu moments
-        ax_mu.errorbar(mass_list, mu_l_means, yerr=mu_l_errs, fmt='o', ms=6, capsize=3, color='red', label='$\mu_l$')
-        ax_mu.errorbar(mass_list, mu_u_means, yerr=mu_u_errs, fmt='o', ms=6, capsize=3, color='orange', label='$\mu_u$')
+        ax_mu.errorbar(mass_list, mu_l_means, yerr=mu_l_errs, fmt='o', ms=6, capsize=3, color='red', label=r'$\mu_l$')
+        ax_mu.errorbar(mass_list, mu_u_means, yerr=mu_u_errs, fmt='o', ms=6, capsize=3, color='orange', label=r'$\mu_u$')
         ax_mu.set_xlabel("Isotope mass number")
-        ax_mu.set_ylabel("Magnetic moment / $\mu_N$")
+        ax_mu.set_ylabel(r"Magnetic moment / $\mu_N$")
         ax_mu.set_title(f"{element} μ vs isotope")
         ax_mu.grid(True, linestyle=':', alpha=0.32)
         ax_mu.legend()

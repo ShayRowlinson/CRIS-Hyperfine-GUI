@@ -13,3 +13,12 @@ bin_size_MHz = 20.0
 tof_auto = true
 tof_lower = 0.0
 tof_upper = 30.0
+# Wavemeter reference correction (off until checked against the frequency scans).
+# In this campaign the reference channel reads the 87Rb D1 line, F=2 -> F'=1
+# (12578.84851 cm-1): scan 3596 reads 10 MHz above it and scan 3682 6 MHz above it.
+# The D2 line (F=2 -> F'=3, 12816.47036 cm-1) is the program's default.
+wavemeter_correction = false
+reference_channel = "wavenumber_2"
+reference_wavenumber = 12578.84851
+reference_max_offset_MHz = 300.0
+reference_max_spread_MHz = 20.0
