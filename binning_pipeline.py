@@ -52,9 +52,10 @@ class ExperimentConfig:
     tof_lower: float = 0.0                     # us, used when tof_auto is False
     tof_upper: float = 30.0
     # Wavemeter reference correction. The reference laser (eg. a diode locked to a
-    # rubidium line) is read on reference_channel. Its drift from reference_wavenumber
-    # is subtracted, reading by reading, from the spectroscopy channel before the
-    # harmonic is applied.
+    # rubidium line) is read on reference_channel. Its mean offset from
+    # reference_wavenumber over the scan is subtracted from the spectroscopy channel
+    # before the harmonic is applied. (One value per scan: correcting reading by
+    # reading only adds the wavemeter's reading noise, and made the fits worse.)
     wavemeter_correction: bool = False
     reference_channel: str = "wavenumber_2"
     reference_wavenumber: float = RB87_D2_F2_F3          # cm^-1
@@ -169,8 +170,8 @@ def process_scan(job, scan_index=1):
 def apply_reference_correction(data, cfg):
     """Correct the spectroscopy channel for wavemeter drift using the reference laser.
 
-    correction = reference reading - known reference wavenumber, worked out for each
-    reading and subtracted from cfg.wavenumber_channel. Returns (data, summary), with
+    correction = mean over the scan of (reference reading - known reference
+    wavenumber), subtracted from cfg.wavenumber_channel. Returns (data, summary), with
     summary None when the correction is switched off. Raises ValueError when the
     reference is missing, far from its known value, or jumps within the scan.
     """
@@ -198,8 +199,7 @@ def apply_reference_correction(data, cfg):
             f"(limit {cfg.reference_max_spread_MHz:g} MHz), so it probably lost its lock. "
             "Check this scan before binning it with the correction.")
     data = data.copy()
-    values = data[spec].to_numpy(dtype=float)
-    data[spec] = np.where(good, values - (reading - cfg.reference_wavenumber), values)
+    data[spec] = data[spec].to_numpy(dtype=float) - float(np.mean(offset))
     summary = {
         "reference_channel": ref,
         "reference_wavenumber": cfg.reference_wavenumber,

@@ -62,12 +62,12 @@ def test_correction_off_by_default():
     assert (out["wavenumber_1"] == 10000.0).all()
 
 
-def test_correction_subtracts_reference_drift_row_by_row():
+def test_correction_subtracts_mean_reference_offset():
     cfg = bp.ExperimentConfig(wavemeter_correction=True)
     drift = np.array([0.0, 1e-4, 2e-4, 3e-4])         # cm^-1, up to 9 MHz
     data = _wm_frame(cfg.reference_wavenumber + drift)
     out, summary = bp.apply_reference_correction(data, cfg)
-    np.testing.assert_allclose(out["wavenumber_1"], 10000.0 - drift, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(out["wavenumber_1"], 10000.0 - 1.5e-4, rtol=0, atol=1e-9)
     assert summary["mean_correction_MHz"] == pytest.approx(1.5e-4 * CM_TO_MHZ, abs=1e-3)
     assert (data["wavenumber_1"] == 10000.0).all()     # the input is not changed
 
