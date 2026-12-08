@@ -59,13 +59,35 @@ class MainGUI(tk.Tk):
         self.notebook.add(self.fitting_tab, text="Fitting")
         self.notebook.add(self.centroid_tab, text="Centroid Plot")
         self.notebook.add(self.moments_tab, text="Extract Moments")
+        self._wheel_rest = 0.0
         self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        # Linux (X11) sends buttons 4 and 5 instead of <MouseWheel>
+        self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
+        self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
 
     def _on_mousewheel(self, event):
         """
         Scroll vertically with mousewheel
         """
-        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        steps = wheel_steps(event.delta, self.tk.call("tk", "windowingsystem"))
+        # Touchpads send many small deltas: keep the fraction until it adds up to a step.
+        self._wheel_rest += steps
+        whole = int(self._wheel_rest)
+        if whole:
+            self._wheel_rest -= whole
+            self.canvas.yview_scroll(-whole, "units")
 
 
-MainGUI().mainloop()
+def wheel_steps(delta, windowing_system):
+    """
+    Scroll steps for one <MouseWheel> event (positive = up).
+    Windows sends multiples of 120 per notch. macOS (aqua) with Tk 8.6 sends small
+    numbers (1, 2, 3...) per notch, so dividing by 120 there gave 0 and no scrolling.
+    """
+    if windowing_system == "aqua" and abs(delta) < 120:
+        return float(delta)
+    return delta / 120.0
+
+
+if __name__ == "__main__":
+    MainGUI().mainloop()

@@ -163,3 +163,38 @@ def test_iscool_no_files_is_a_clear_error(tmp_path):
     (tmp_path / "115").mkdir()
     with pytest.raises(FileNotFoundError):
         get_array_iscool(str(tmp_path), [1, 999], "iscool2")
+
+
+# --- Auto start fallback ----------------------------------------------------
+
+def test_auto_start_fallback_keeps_A_ratio(monkeypatch):
+    import auto_start
+
+    def no_assignment(*a, **k):
+        raise RuntimeError("too few peaks")
+    seen = []
+
+    def record(x, y, yerr, I, J_l, J_u, values, **k):
+        seen.append(dict(values))
+        raise RuntimeError("stop here")
+    monkeypatch.setattr(auto_start, "assignment_search", no_assignment)
+    monkeypatch.setattr(auto_start, "staged_fit", record)
+    x = np.linspace(-3000, 3000, 300)
+    y = np.exp(-0.5 * (x / 30) ** 2) + np.exp(-0.5 * ((x - 900) / 30) ** 2) + 0.01
+    with pytest.raises(RuntimeError, match="None of the candidate fits converged"):
+        auto_start.auto_fit(x, y, np.full_like(x, 0.05), 4.5, 1.5, 0.5, A_ratio=0.5419)
+    assert seen
+    for values in seen:
+        assert values["Au"] == pytest.approx(0.5419 * values["Al"])
+
+
+def test_auto_start_no_grid_fallback_when_excluding_lines(monkeypatch):
+    import auto_start
+
+    def no_assignment(*a, **k):
+        raise RuntimeError("No peaks left after removing the other state's lines")
+    monkeypatch.setattr(auto_start, "assignment_search", no_assignment)
+    monkeypatch.setattr(auto_start, "pattern_search", lambda *a, **k: pytest.fail("grid search used"))
+    x = np.linspace(-3000, 3000, 300)
+    with pytest.raises(RuntimeError, match="No peaks left"):
+        auto_start.auto_fit(x, np.ones_like(x), np.ones_like(x), 4.5, 1.5, 0.5, exclude=[0.0])

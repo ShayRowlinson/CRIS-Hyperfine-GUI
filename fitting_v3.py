@@ -92,13 +92,16 @@ class Fitting(ttk.Frame):
         self.scale_vars = {1: DoubleVar(value=10), 2: DoubleVar(value=10)}
         self.FWHMg_vars = {1: DoubleVar(value=100), 2: DoubleVar(value=100)}
         self.FWHMl_vars = {1: DoubleVar(value=100), 2: DoubleVar(value=100)}
-        self.intensity_vars = {1: DoubleVar(value=1.0), 2: DoubleVar(value=1.0)}
         # Line shape (per fit). Intensities: Racah, Saturation (Racah bent towards the saturated
         # limit by one parameter) or Free (one amplitude per line, the behaviour of version 3.0).
         self.intensity_mode = {1: StringVar(value="Free"), 2: StringVar(value="Free")}
         self.peak_shape = {1: StringVar(value="Voigt"), 2: StringVar(value="Voigt")}
         self.sidepeaks = {1: tk.IntVar(value=0), 2: tk.IntVar(value=0)}
-        self.background_vars = {1: DoubleVar(value=0.0005), 2: DoubleVar(value=0.0005)}
+        # One constant background is fitted for the whole spectrum, so both fits share it.
+        shared_background = DoubleVar(value=0.0005)
+        self.background_vars = {1: shared_background, 2: shared_background}
+        self._background_max = 0.01  # slider range, set from the data when a scan is imported
+        self.model_at_data = None    # full fitted model at the data points, for residuals
         self.A_ratio = {1: None, 2: None}
         self.B_ratio = {1: None, 2: None}
         self._updating_A = False
@@ -206,7 +209,7 @@ class Fitting(ttk.Frame):
         self._add_param_slider(self.fitparam_frame, 5, "scale", self.scale_vars[fit], from_=0, to=20)
         self._add_param_slider(self.fitparam_frame, 6, "FWHM_g", self.FWHMg_vars[fit], from_=0, to=5000)
         self._add_param_slider(self.fitparam_frame, 7, "FWHM_l", self.FWHMl_vars[fit], from_=0, to=5000)
-        self._add_param_slider(self.fitparam_frame, 9, "Background", self.background_vars[fit], from_=0, to=0.00001)
+        self._add_param_slider(self.fitparam_frame, 9, "Background", self.background_vars[fit], from_=0, to=self._background_max)
         ttk.Label(self.fitparam_frame, text="Intensities").grid(row=10, column=0, sticky="e")
         ttk.Combobox(self.fitparam_frame, textvariable=self.intensity_mode[fit], values=INTENSITY_CHOICES,
                      state="readonly", width=10).grid(row=10, column=1, columnspan=2, sticky="w")
@@ -241,7 +244,7 @@ class Fitting(ttk.Frame):
             
             for var in [
                 self.df_vars[fit], self.scale_vars[fit], self.FWHMg_vars[fit], self.FWHMl_vars[fit],
-                self.intensity_vars[fit], self.background_vars[fit],
+                self.background_vars[fit],
                 self.intensity_mode[fit], self.peak_shape[fit], self.sidepeaks[fit]
             ]:
                 var.trace_add("write", lambda *args, fit=fit: self._slider_update_estimate(fit))
@@ -302,6 +305,11 @@ class Fitting(ttk.Frame):
             return
     
         self.data = df
+        y = (df['y'] / df['bunches']).to_numpy(dtype=float)
+        y_max = float(np.nanmax(y[np.isfinite(y)])) if np.isfinite(y).any() else 0.0
+        self._background_max = y_max if y_max > 0 else 0.01
+        self._render_param_widgets()
+        self.model_at_data = None
         for fit_num in (1,2):
             self.fits[fit_num]["fit_curve"] = None
             self.fits[fit_num]["estimate_curve"] = None
@@ -384,16 +392,22 @@ class Fitting(ttk.Frame):
             return
 
         fit_x = np.linspace(x.min(), x.max(), 500)
-        total_fitted_curve = datasource.evaluate(fit_x)
+        background = hfs_fitting.fitted_background(datasource)
+        # residuals use the full model (all fits + background) at the data points
+        self.model_at_data = datasource.evaluate(x)
 
         stats = hfs_fitting.fit_statistics(f)
         for fit_num in fits_to_run:
-            self.fits[fit_num]["last_fit_hfs"] = active_models[fit_num] 
+            hfs = active_models[fit_num]
+            self.fits[fit_num]["last_fit_hfs"] = hfs
             self.fits[fit_num]["fit_stats"] = stats
-            self.fits[fit_num]["fit_curve"] = total_fitted_curve 
+            # each fit is drawn on its own, on top of the shared background
+            self.fits[fit_num]["fit_curve"] = hfs.f(fit_x) + background
             self.fits[fit_num]["fit_x"] = fit_x
             self.fits[fit_num]["estimate_visible"] = False
             self.fits[fit_num]["estimate_curve"] = None
+        for fit_num in fits_to_run:
+            self._load_fitted_values(fit_num, active_models[fit_num], background)
 
         self._plot_data()
         self._update_fit_results_box()
@@ -417,7 +431,6 @@ class Fitting(ttk.Frame):
             "racah": self.intensity_mode[fit_num].get() == "Racah",
             "peak": PEAK_CHOICES[self.peak_shape[fit_num].get()],
             "sidepeaks": self._sidepeak_count(fit_num),
-            "intensity": self.intensity_vars[fit_num].get(),
             "background": self.background_vars[fit_num].get(),
         }
 
@@ -569,6 +582,18 @@ class Fitting(ttk.Frame):
                 writer.writerow(new_row)
             messagebox.showinfo("Success", f"Fit parameters (with uncertainties) saved to:\n{save_path}")
 
+    def _load_fitted_values(self, fit_num, hfs, background):
+        """Put the fitted values back into the sliders, so the next fit starts from them."""
+        p = hfs.params
+        for name, var in (("Al", self.A_l_vars), ("Au", self.A_u_vars), ("Bl", self.B_l_vars),
+                          ("Bu", self.B_u_vars), ("centroid", self.df_vars), ("scale", self.scale_vars),
+                          ("FWHMG", self.FWHMg_vars), ("FWHML", self.FWHMl_vars)):
+            if name in p:
+                var[fit_num].set(round(float(p[name].value), 4))
+        self.background_vars[fit_num].set(float(f"{background:.6g}"))
+        if self.fits[fit_num]["estimate_visible"]:
+            self._update_estimate(fit_num)
+
     def _expand_plot(self):
         """Opens a new top-level window with a larger version of the current plot."""
         if self.data is None:
@@ -590,10 +615,9 @@ class Fitting(ttk.Frame):
                 ax_main.plot(self.fits[fit_num]["fit_x"], self.fits[fit_num]["fit_curve"], color=colors[fit_num], label=f'Fit {fit_num}')
         ax_main.legend()
         ax_main.grid(True)
-        if len(axs) > 1 and self.fits[self.selected_fit]["fit_curve"] is not None:
-            from scipy.interpolate import interp1d
-            fit_interp = interp1d(self.fits[self.selected_fit]["fit_x"], self.fits[self.selected_fit]["fit_curve"], kind='linear', fill_value="extrapolate")
-            residuals = y - fit_interp(x)
+        if len(axs) > 1 and getattr(self, "model_at_data", None) is not None and len(self.model_at_data) == len(x):
+            residuals = y - self.model_at_data
+            axs[1].set_ylabel("Data - model")
             axs[1].errorbar(x, residuals, yerr=yerr, fmt='o', markersize=1, color='red', ecolor='black', capsize=2)
             axs[1].axhline(0, color='grey', lw=1, linestyle='--')
             axs[1].grid(True)
@@ -639,6 +663,7 @@ class Fitting(ttk.Frame):
         
     def _clear_selected_fit(self):
         self.fits[self.selected_fit]["fit_curve"] = None
+        self.model_at_data = None
         self._plot_data()
 
     def _update_fit_results_box(self):
