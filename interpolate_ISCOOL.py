@@ -8,7 +8,7 @@ from typing import Tuple
 from numpy.typing import ArrayLike
 
 def filter_ISCOOL(path: str, mass_range: list, filename: str, ISCOOL_voltage_multiplier: float, plot: bool = False, 
-				  iscool_columns: list = ['timestamp', 'offset', 'iscool_voltage'], method: str = 'spline_iscool', **args) -> interp1d:
+				  iscool_columns: tuple = ('timestamp', 'offset', 'iscool_voltage'), method: str = 'spline_iscool', **args) -> interp1d:
 	'''Main function to call for filtering ISCOOL. Two methods: linear spline or Savitzky-Golay filter
 
         Parameters
@@ -70,7 +70,7 @@ def filter_ISCOOL(path: str, mass_range: list, filename: str, ISCOOL_voltage_mul
 	else:
 		raise RuntimeError('Not yet implemented')
 
-def interpolateISCOOL(path: str, mass_range: list, filename: str, ISCOOL_voltage_multiplier: float, plot: bool = False, iscool_columns: list = ['timestamp', 'offset', 'iscool_voltage']) -> interp1d:
+def interpolateISCOOL(path: str, mass_range: list, filename: str, ISCOOL_voltage_multiplier: float, plot: bool = False, iscool_columns: tuple = ('timestamp', 'offset', 'iscool_voltage')) -> interp1d:
 	'''Creates a linear spline for ISCOOL interpolation. Adds one value at the beginning and end to not raise the input x is outside of interpolation range
 
         Parameters
@@ -110,7 +110,7 @@ def interpolateISCOOL(path: str, mass_range: list, filename: str, ISCOOL_voltage
 		plt.show()
 	return ISCOOL_spline
 
-def get_array_iscool(path: str, mass_range: list, filename: str, iscool_columns: list = ['timestamp', 'offset', 'iscool_voltage']) -> Tuple[ArrayLike,ArrayLike]:
+def get_array_iscool(path: str, mass_range: list, filename: str, iscool_columns: tuple = ('timestamp', 'offset', 'iscool_voltage')) -> Tuple[ArrayLike,ArrayLike]:
 	'''Reads the timestamp and ISCOOL readout for a given mass range and returns in an array
 
         Parameters
@@ -144,7 +144,7 @@ def get_array_iscool(path: str, mass_range: list, filename: str, iscool_columns:
 			iscool_path = os.path.join(mass_path, scan, f'{filename}_ds.csv') # define the path to the iscool file
 			if not os.path.isfile(iscool_path):
 				continue # this scan has no ISCOOL file
-			tempiscool = pd.read_csv(iscool_path, sep=';', header=None, names=iscool_columns) # read iscool
+			tempiscool = pd.read_csv(iscool_path, sep=';', header=None, names=list(iscool_columns)) # read iscool
 			iscool = np.concatenate((iscool, np.array(tempiscool['iscool_voltage']))) # concatenate it to an array with the rest of the iscool values
 			timestamp = np.concatenate((timestamp,np.array(tempiscool['timestamp']))) # concatenate it to an array with the rest of the timestamp values
 	if len(timestamp) == 0:
