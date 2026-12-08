@@ -11,6 +11,9 @@ import matplotlib.pyplot as plt
 import pandas as pd 
 from interpolate_ISCOOL import filter_ISCOOL
 
+# 1 cm^-1 is c * 100 cm/m = 29979.2458 MHz
+CM_TO_MHZ = 29979.2458
+
 # change the some of the class variables to what you need. This is just for silver
 class Dopplershift_data:
 
@@ -32,12 +35,12 @@ class Dopplershift_data:
                 "powermeter_1": ['timestamp', 'offset', 'powermeter_1'],
                 "powermeter_3": ['timestamp', 'offset', 'powermeter_3'],
                 "cec_voltage": ['timestamp', 'offset', 'cec_measured_voltage', 'cec_set_voltage']}
-    # dict that shows which data has been loaded already
-    _loaded_devices = {}
     # you can change all of these in this file or after you initialise the class in main.py by using eg. Dopplershift_data.bin_size_voltage = 4
     bin_size_voltage = 2
     bin_size_MHz = 30
-    _bin_size_cm = bin_size_MHz*0.0000334
+    # MHz -> cm^-1 factor used for the bin width. Versions before 3.1 used 0.0000334,
+    # which made the bins 0.13 % wider than asked (30.04 MHz for 30 MHz).
+    mhz_to_cm = 1.0 / CM_TO_MHZ
     min_TOFgate_width = 1 #microseconds. The old check compared bin indices (0.1 us bins) with 10, so 1 us keeps the same behaviour (in case the Q switch of the non res in TOF is higher than the actual bunch, the Q switch gives a very narrow TOF so this is the minimum width the TOF gate should be)
     _transition_wavenumber = 45945.340 # in cm^-1
     # mass range over which you want to interpolate ISCOOL over (tbh you can choose 1, 100000 if you want, its more in the case if you want to omit a certain mass)
@@ -77,19 +80,19 @@ class Dopplershift_data:
         self._voltage_scanning = voltage_scanning
         self._wn_channel = wn_channel
         self._wn_bounds = wn_bounds
-        print(exact_mass)
+        # which data files have been loaded for this scan (one dict per scan, not shared)
+        self._loaded_devices = {}
 
         if not all([data_folder, save_data_path, save_fig_path]):
             raise ValueError("All path arguments (data_folder, save_data_path, save_fig_path) must be supplied.")
 
         # Define internal paths for this scan
+        self._DATA_FOLDER = os.path.join(data_folder, "")
         self._PATH = os.path.join(data_folder, str(mass), f"scan_{scan}") + os.sep
         self._SAVEPATH = os.path.join(save_data_path, str(mass)) + os.sep
         self._SAVEPATH_FIG = os.path.join(save_fig_path, str(mass)) + os.sep
-
-        # Create save directories if they don't exist
-        os.makedirs(self._SAVEPATH, exist_ok=True)
-        os.makedirs(self._SAVEPATH_FIG, exist_ok=True)
+        # The save folders are made only when something is saved, so reading a
+        # scan never writes into the raw data folder.
     
     def extract_raw_data(self, devices_to_read: dict, path: str) -> pd.DataFrame:
         '''Reads and saves all data from the given devices to a Pandas DataFrame indexed and sorted by timestamp
@@ -397,10 +400,9 @@ class Dopplershift_data:
         '''
         if wavenumber.lower() == 'wavenumber_mixed':
             data[wavenumber] = data['wavenumber_4'] + data['wavenumber_3']
-        try:
-            return data[(data[wavenumber] > self._wn_bounds[0]) & (data[wavenumber] < self._wn_bounds[1])]
-        except:
-            raise print('No valid wavenumber channel was given')
+        if wavenumber not in data.columns:
+            raise ValueError(f"Wavenumber channel '{wavenumber}' is not in the wavemeter data")
+        return data[(data[wavenumber] > self._wn_bounds[0]) & (data[wavenumber] < self._wn_bounds[1])]
 
     def dopplershift_wn(self, data: pd.DataFrame, freq_multiplier: int) -> ArrayLike:
         '''Frequency multiplies and dopplershifts the spectroscopy channel
@@ -415,10 +417,9 @@ class Dopplershift_data:
         -------
         ArrayLike
         '''
-        try:
-            wn = data[self._wn_channel].to_numpy() * freq_multiplier
-        except:
-            raise print('Wavenumber is not loaded or not valid')
+        if self._wn_channel not in data.columns:
+            raise ValueError(f"Wavenumber channel '{self._wn_channel}' is not in the wavemeter data")
+        wn = data[self._wn_channel].to_numpy() * freq_multiplier
         voltage = data['voltage'].to_numpy()
         beta_voltage = np.sqrt(1 - ( ((self._exact_mass * self.amu)**2) / ( (voltage+(self._exact_mass*self.amu))*(voltage+(self._exact_mass*self.amu)) ) ))
         return wn * (1 - beta_voltage) / np.sqrt(1 - (beta_voltage*beta_voltage)) 
@@ -471,8 +472,8 @@ class Dopplershift_data:
         df = pd.DataFrame()
         df[['x','xerr']] = groups[self._wn_channel].agg(['mean','std'])
         df['xerr'] = df['xerr'].fillna(0)
-        df['x'] = (df['x'] - self._transition_wavenumber) * 29979.2458 
-        df['xerr'] = df['xerr'] * 29979.2458
+        df['x'] = (df['x'] - self._transition_wavenumber) * CM_TO_MHZ
+        df['xerr'] = df['xerr'] * CM_TO_MHZ
         df['y'] = (groups.count()['timestamp_copy'] - groups['delta_t'].agg(lambda x: x.le(0).sum())) # minus the empty bunches, doesnt matter if you take timestamp or smt else
         df['yerr'] = np.sqrt(df['y'])
         df['bunches'] = ([len(array) for array in list(groups['timestamp_copy'].unique())])
@@ -505,14 +506,15 @@ class Dopplershift_data:
         pd.DataFrame
         '''
         data[self._wn_channel] = self.dopplershift_wn(data, freq_multiplier)
-        spectrum_bins = np.arange(data[self._wn_channel].min(), data[self._wn_channel].max() + self.bin_size_MHz*0.0000334, self.bin_size_MHz*0.0000334)
+        bin_cm = self.bin_size_MHz * self.mhz_to_cm
+        spectrum_bins = np.arange(data[self._wn_channel].min(), data[self._wn_channel].max() + bin_cm, bin_cm)
         data['digit_index'] = np.digitize(data[self._wn_channel], spectrum_bins) 
         groups = data.groupby('digit_index')
         df = pd.DataFrame()
         df[['x','xerr']] = groups[self._wn_channel].agg(['mean','std'])
         df['xerr'] = df['xerr'].fillna(0)
-        df['x'] = (df['x'] - self._transition_wavenumber) * 29979.2458
-        df['xerr'] = df['xerr'] * 29979.2458
+        df['x'] = (df['x'] - self._transition_wavenumber) * CM_TO_MHZ
+        df['xerr'] = df['xerr'] * CM_TO_MHZ
         df['y'] = (groups.count()['timestamp_copy'] - groups['delta_t'].agg(lambda x: x.le(0).sum())) # minus the empty bunches, doesnt matter if you take timestamp or smt else
         df['yerr'] = np.sqrt(df['y'])
         df['bunches'] = ([len(array) for array in list(groups['bunch_no'].unique())])
@@ -641,11 +643,8 @@ class Dopplershift_data:
         plt.ylabel('Countrate per ion bunch', fontsize = 14)
         plt.tick_params(axis='both', which='major', labelsize=14)
         if save:
-            try:
-                fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
-            except:
-                os.mkdir(self._SAVEPATH_FIG)
-                fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
+            os.makedirs(self._SAVEPATH_FIG, exist_ok=True)
+            fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
         return fig
 
     def save_data(self, data: pd.DataFrame) -> None:
@@ -656,11 +655,8 @@ class Dopplershift_data:
         data: pd.Dataframe
             Analysed data for this scan
         '''
-        try:
-            data.to_csv(self._SAVEPATH + str(self._scan) + '.csv', sep = ';')
-        except:
-            os.mkdir(self._SAVEPATH)
-            data.to_csv(self._SAVEPATH + str(self._scan) + '.csv', sep = ';')
+        os.makedirs(self._SAVEPATH, exist_ok=True)
+        data.to_csv(self._SAVEPATH + str(self._scan) + '.csv', sep = ';')
 
     def plot(self, data: pd.DataFrame, fig: plt.figure, ax: Union[plt.Axes, ArrayLike], save: bool = False, save_format: str = 'png', **kwargs) -> plt.figure:
         '''Save data in .csv format
@@ -695,11 +691,8 @@ class Dopplershift_data:
         plt.tick_params(axis='both', which='major', labelsize=14)
         plt.title(str(self._mass)+" Scan "+str(self._scan))
         if save:
-            try:
-                fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
-            except:
-                os.mkdir(self._SAVEPATH_FIG)
-                fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
+            os.makedirs(self._SAVEPATH_FIG, exist_ok=True)
+            fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
         return fig
 
     def poisson_interval_high(self, data: ArrayLike, alpha: Union[int,float] = 0.32) -> ArrayLike:
@@ -767,9 +760,6 @@ class Dopplershift_data:
         plt.ylabel('Countrate per ion bunch', fontsize = 14)
         plt.tick_params(axis='both', which='major', labelsize=14)
         if save:
-            try:
-                fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
-            except:
-                os.mkdir(self._SAVEPATH_FIG)
-                fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
+            os.makedirs(self._SAVEPATH_FIG, exist_ok=True)
+            fig.savefig(f'{self._SAVEPATH_FIG}{self._scan}_wm_{self._wn_channel[11:]}.{save_format}', dpi = 400, bbox_inches='tight')
         return fig

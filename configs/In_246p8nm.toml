@@ -13,3 +13,11 @@ bin_size_MHz = 20.0
 tof_auto = true
 tof_lower = 0.0
 tof_upper = 30.0
+# Wavemeter reference correction (off until checked against the raw scans).
+# The reference channel of scan 3596 reads 12578.849 cm-1, which is the 87Rb D1 line
+# (F=2 -> F'=1 is 12578.84851 cm-1), not the D2 line (12816.47036 cm-1).
+wavemeter_correction = false
+reference_channel = "wavenumber_2"
+reference_wavenumber = 12816.47036
+reference_max_offset_MHz = 300.0
+reference_max_spread_MHz = 20.0
