@@ -6,7 +6,17 @@ import pytest
 tk = pytest.importorskip("tkinter")
 
 
+def _need_display():
+    # The GUI modules select the TkAgg backend, which needs a display.
+    try:
+        root = tk.Tk()
+        root.destroy()
+    except tk.TclError:
+        pytest.skip("no display")
+
+
 def test_wheel_steps():
+    _need_display()
     from main_v3 import wheel_steps
     assert wheel_steps(120, "win32") == 1
     assert wheel_steps(-240, "win32") == -2
@@ -18,11 +28,7 @@ def test_wheel_steps():
 
 @pytest.fixture
 def app(tmp_path, monkeypatch):
-    try:
-        root = tk.Tk()
-        root.destroy()
-    except tk.TclError:
-        pytest.skip("no display")
+    _need_display()
     monkeypatch.chdir(tmp_path)  # paths must not depend on the folder the GUI starts from
     import main_v3
     window = main_v3.MainGUI()
