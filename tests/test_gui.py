@@ -6,12 +6,20 @@ import pytest
 tk = pytest.importorskip("tkinter")
 
 
+_display = {}
+
+
 def _need_display():
     # The GUI modules select the TkAgg backend, which needs a display.
-    try:
-        root = tk.Tk()
-        root.destroy()
-    except tk.TclError:
+    # Checked once: creating Tk again and again can fail on Windows CI.
+    if "ok" not in _display:
+        try:
+            root = tk.Tk()
+            root.destroy()
+            _display["ok"] = True
+        except tk.TclError:
+            _display["ok"] = False
+    if not _display["ok"]:
         pytest.skip("no display")
 
 
@@ -26,20 +34,27 @@ def test_wheel_steps():
     assert wheel_steps(30, "win32") == 0.25  # touchpad: adds up over several events
 
 
-@pytest.fixture
-def app(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def app(tmp_path_factory):
+    """One main window for all tests: creating Tk twice in a process can fail on Windows CI."""
     _need_display()
-    monkeypatch.chdir(tmp_path)  # paths must not depend on the folder the GUI starts from
-    import main_v3
-    window = main_v3.MainGUI()
-    window.update()
-    yield window
-    window.destroy()
+    folder = tmp_path_factory.mktemp("start")
+    old = os.getcwd()
+    os.chdir(folder)  # paths must not depend on the folder the GUI starts from
+    try:
+        import main_v3
+        window = main_v3.MainGUI()
+        window.update()
+        window.start_folder = str(folder)
+        yield window
+        window.destroy()
+    finally:
+        os.chdir(old)
 
 
-def test_main_window_starts(app, tmp_path):
+def test_main_window_starts(app):
     assert set(app.notebook.tabs())
-    assert os.listdir(tmp_path) == []   # starting the GUI writes nothing
+    assert os.listdir(app.start_folder) == []   # starting the GUI writes nothing
 
 
 def test_background_is_shared_between_fits(app):
