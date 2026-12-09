@@ -170,4 +170,4 @@ Example Sb_123.csv left as guide
 
 -----------------------------------------------------------------------------------------------------------------------------------
 
-For any questions: contact me at shayrowlinson@gmail.com or shay.rowlinson@student.manchester.ac.uk
+For any questions: contact me at shayrowlinson@gmail.com or shay.rowlinson@manchester.ac.uk
