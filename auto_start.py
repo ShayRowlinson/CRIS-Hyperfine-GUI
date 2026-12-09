@@ -16,6 +16,10 @@ Automatic starting values for hyperfine fits, without any user guesses.
 
 Returning several ranked solutions, not one, lets the user see when a spectrum is
 ambiguous. Nothing here imports tkinter.
+
+Isomers: fit the strongest state first, then run auto_fit for the second state with
+other_state set to the first state's fitted lines. Those are subtracted, so only the
+peaks the first state leaves unexplained are searched.
 """
 
 import itertools
@@ -407,7 +411,7 @@ def staged_fit(x, y, yerr, I, J_l, J_u, values, fixed=None, intensities="racah",
 
 
 def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, A_ratio=None, exclude=None,
-             intensities="racah"):
+             intensities="racah", other_state=None):
     """Search for starting values and fit the best candidates.
 
     Fits use Racah intensities (or 'saturation', one extra parameter), which makes the line
@@ -415,9 +419,19 @@ def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, 
     equally well). If the measured intensities lean towards saturation, a mirror solution can
     fit better than the right one; a known A_ratio (A_u/A_l, e.g. from a reference isotope)
     rules those out.
+
+    other_state: for a second state (an isomer) in the same spectrum, the first state's
+    fitted lines at x, without background. They are subtracted first, so the search and
+    the fits see only what the first state does not explain.
+
     Returns solutions sorted by chi-square, best first, with duplicates removed.
     """
     x, y, yerr = (np.asarray(a, float) for a in (x, y, yerr))
+    if other_state is not None:
+        other_state = np.asarray(other_state, float)
+        if other_state.shape != y.shape:
+            raise ValueError("other_state must hold one value per data point")
+        y = y - other_state
     n_freq = len(np.unique(np.round(x, 3)))
     if n_freq < MIN_SCAN_POINTS:
         raise RuntimeError(f"The file holds only {n_freq} distinct frequenc{'y' if n_freq == 1 else 'ies'}, "

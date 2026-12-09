@@ -313,6 +313,10 @@ class Fitting(ttk.Frame):
             self.fits[fit_num]["fit_curve"] = None
             self.fits[fit_num]["estimate_curve"] = None
             self.fits[fit_num]["fit_x"] = None
+            # a fit of the previous scan must not be saved, or subtracted by Auto start, for this one
+            self.fits[fit_num]["last_fit_hfs"] = None
+            self.fits[fit_num]["fit_stats"] = None
+        self._update_fit_results_box()
         self._plot_data()
         for fit_num in (1,2):
             if self.fits[fit_num]["estimate_visible"]:
@@ -653,7 +657,10 @@ class Fitting(ttk.Frame):
         
     def _clear_selected_fit(self):
         self.fits[self.selected_fit]["fit_curve"] = None
+        self.fits[self.selected_fit]["last_fit_hfs"] = None
+        self.fits[self.selected_fit]["fit_stats"] = None
         self.model_at_data = None
+        self._update_fit_results_box()
         self._plot_data()
 
     def _update_fit_results_box(self):
@@ -770,14 +777,23 @@ class Fitting(ttk.Frame):
         A_ratio = self.A_ratio[fit] if self.Au_Al_fix[fit].get() else None
         intensities = "saturation" if self.intensity_mode[fit].get() == "Saturation" else "racah"
         x, y, yerr = self._spectrum()
+        # Isomer: if the other fit already has a result, its lines are subtracted first,
+        # so the search only sees the peaks it leaves unexplained.
+        other = 2 if fit == 1 else 1
+        other_hfs = self.fits[other]["last_fit_hfs"]
+        other_state = other_hfs.f(x) if other_hfs is not None else None
         self._auto_queue = queue.Queue()
+        self._auto_other = other if other_state is not None else None
         ratio_text = f", A_u/A_l = {A_ratio:.4f}" if A_ratio else ""
         self._show_auto_text(f"Auto start for fit {fit} (I = {I:g}, J = {J_l:g} -> {J_u:g}{ratio_text})...\n")
+        if other_state is not None:
+            self._show_auto_text(f"Fit {other}'s fitted lines are subtracted first (second state, e.g. an isomer).\n",
+                                 append=True)
 
         def worker():
             try:
                 solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
-                                                intensities=intensities,
+                                                intensities=intensities, other_state=other_state,
                                                 progress=lambda m: self._auto_queue.put(("progress", m)))
                 self._auto_queue.put(("done", solutions))
             except Exception as e:
@@ -830,7 +846,15 @@ class Fitting(ttk.Frame):
         if not self.Au_Al_fix[fit].get():
             lines.append("Tip: if A_u/A_l is known (e.g. from a reference isotope), set A_l and A_u, "
                          "tick 'A_u/A_l Fix' and run Auto start again to rule out mirror solutions.")
-        lines.append("Solution 1 loaded into the fit. Press 'Fit Peaks' to refine.")
+        other = getattr(self, "_auto_other", None)
+        if other is not None:
+            lines.append(f"Solution 1 loaded into fit {fit}. Tick 'Active' for fits {min(fit, other)} and "
+                         f"{max(fit, other)} and press 'Fit Peaks' to fit both states together.")
+        else:
+            lines.append("Solution 1 loaded into the fit. Press 'Fit Peaks' to refine.")
+        if other is None and fit == 1:
+            lines.append("Isomer in the spectrum? Fit the strongest state first, then run Auto start "
+                         "on the other fit: the first state's lines are subtracted.")
         self._show_auto_text("\n".join(lines) + "\n")
         if self.fits[fit]["estimate_visible"]:
             self._update_estimate(fit)

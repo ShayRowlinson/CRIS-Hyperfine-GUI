@@ -209,8 +209,19 @@ isotope, tick **A_u/A_l Fix**, then press Auto start. This rules out "mirror" so
 which can fit nearly as well when the line intensities differ from the Racah values. On the In-115 scans of the
 246.8 nm campaign, it finds the right solution for all 43 complete scans with the ratio locked, against 38 without.
 
-Auto start fits one state. For a spectrum with an isomer, run it for the ground state first, then set up Fit 2 by
-hand.
+#### Two states (an isomer)
+
+When a spectrum holds two states, for example a ground state and an isomer:
+
+1. Select the fit for the **strongest** state, set its I, run Auto start and press Fit Peaks with only that fit
+   Active.
+2. Select the other fit, set its I and press Auto start. The first fit's lines are subtracted from the spectrum
+   before the search, so it only looks at the peaks the first state leaves unexplained.
+3. Tick Active for both fits and press Fit Peaks to fit the two states together.
+
+Start with the strongest state: a weak state is found from fewer counts, so its alternatives are often close.
+Check them against the spectrum, and lock A_u/A_l where it is known. Importing a new scan or pressing Clear Fit
+removes a fit's result, so a fit of another scan is never subtracted.
 
 ### Intensities and line shape
 
