@@ -215,8 +215,13 @@ When a spectrum holds two states, for example a ground state and an isomer:
 
 1. Select the fit for the **strongest** state, set its I, run Auto start and press Fit Peaks with only that fit
    Active.
-2. Select the other fit, set its I and press Auto start. The first fit's lines are subtracted from the spectrum
-   before the search, so it only looks at the peaks the first state leaves unexplained.
+2. Select the other fit, set its I and press Auto start. It tries two kinds of start and refines each with a joint
+   fit of both states:
+   - a search with the first fit's lines subtracted, for a second state with peaks of its own (some of them may
+     overlap the first state's);
+   - copies of the first state with A changed by a few percent and the centroid moved by about a line width, for a
+     second state whose lines nearly all overlap the first (same spin, similar moments, small isomer shift).
+   Both fits' sliders are loaded from the best joint fit, and the chi2/ndf listed is for the joint fit.
 3. Tick Active for both fits and press Fit Peaks to fit the two states together.
 
 Start with the strongest state: a weak state is found from fewer counts, so its alternatives are often close.

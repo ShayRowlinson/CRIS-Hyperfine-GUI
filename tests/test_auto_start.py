@@ -171,3 +171,31 @@ def test_other_state_must_match_data():
     x = np.linspace(-1000, 1000, 100)
     with pytest.raises(ValueError, match="one value per data point"):
         auto_start.auto_fit(x, np.ones_like(x), np.ones_like(x), 4.5, 1.5, 0.5, other_state=np.zeros(5))
+
+
+def test_second_state_with_almost_every_line_overlapping():
+    """Same spin, A 5% lower, 30 MHz isomer shift: subtraction leaves almost nothing, shifted copies find it."""
+    rng = np.random.default_rng(3)
+    ratio = 131.41 / 242.5
+    x = np.arange(-3000.0, 3000.0, 10.0)
+
+    def params(Al, centroid, scale):
+        return dict(I=4.5, J_l=1.5, J_u=0.5, A_l=Al, A_u=ratio * Al, B_l=450.0, B_u=0.0, df=centroid, scale=scale,
+                    FWHMg=60.0, FWHMl=15.0, intensities="racah")
+    rate = (hfs_fitting.build_hfs(params(242.0, 0.0, 8.0), 1).f(x)
+            + hfs_fitting.build_hfs(params(230.0, 30.0, 3.0), 2).f(x) + 0.05)
+    counts = rng.poisson(rate * 400)
+    y, yerr = counts / 400, np.sqrt(np.maximum(counts, 1)) / 400
+
+    ground = hfs_fitting.build_hfs(params(242.0, 0.0, 8.0), 1)   # first state, fitted alone
+    hfs_fitting.apply_constraints(ground, 1, A_ratio=ratio)
+    hfs_fitting.fit_spectrum(x, y, yerr, [ground], 0.05)
+    p = ground.params
+    first = params(p["Al"].value, p["centroid"].value, p["scale"].value)
+    first.update(B_l=p["Bl"].value, FWHMg=p["FWHMG"].value, FWHMl=p["FWHML"].value)
+
+    best = auto_start.second_state(x, y, yerr, first, 4.5, 1.5, 0.5, A_ratio=ratio, first_A_ratio=ratio)[0]
+    assert best.values["Al"] == pytest.approx(230.0, abs=2)
+    assert best.values["centroid"] == pytest.approx(30.0, abs=3)
+    assert best.other["Al"] == pytest.approx(242.0, abs=2)
+    assert best.redchi < 1.3

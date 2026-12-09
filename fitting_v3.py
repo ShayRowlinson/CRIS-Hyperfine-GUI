@@ -780,21 +780,33 @@ class Fitting(ttk.Frame):
         # Isomer: if the other fit already has a result, its lines are subtracted first,
         # so the search only sees the peaks it leaves unexplained.
         other = 2 if fit == 1 else 1
-        other_hfs = self.fits[other]["last_fit_hfs"]
-        other_state = other_hfs.f(x) if other_hfs is not None else None
+        has_other = self.fits[other]["last_fit_hfs"] is not None
+        if has_other:
+            # the sliders hold the other fit's fitted values (they are written back after a fit)
+            first = self._collect_fit_params(other)
+            first_fixed = {name: True for name, fix_var in (("Al", self.A_l_fix), ("Au", self.A_u_fix),
+                                                             ("Bl", self.B_l_fix), ("Bu", self.B_u_fix))
+                           if fix_var[other].get()}
+            first_A_ratio = self.A_ratio[other] if self.Au_Al_fix[other].get() else None
         self._auto_queue = queue.Queue()
-        self._auto_other = other if other_state is not None else None
+        self._auto_other = other if has_other else None
         ratio_text = f", A_u/A_l = {A_ratio:.4f}" if A_ratio else ""
         self._show_auto_text(f"Auto start for fit {fit} (I = {I:g}, J = {J_l:g} -> {J_u:g}{ratio_text})...\n")
-        if other_state is not None:
-            self._show_auto_text(f"Fit {other}'s fitted lines are subtracted first (second state, e.g. an isomer).\n",
-                                 append=True)
+        if has_other:
+            self._show_auto_text(f"Second state (e.g. an isomer) next to fit {other}: searching with fit {other}'s "
+                                 f"lines subtracted, and from shifted copies of fit {other} for overlapping lines. "
+                                 "Each start is a joint fit of both states.\n", append=True)
 
         def worker():
             try:
-                solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
-                                                intensities=intensities, other_state=other_state,
-                                                progress=lambda m: self._auto_queue.put(("progress", m)))
+                progress = lambda m: self._auto_queue.put(("progress", m))  # noqa: E731
+                if has_other:
+                    solutions = auto_start.second_state(x, y, yerr, first, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
+                                                        intensities=intensities, first_fixed=first_fixed,
+                                                        first_A_ratio=first_A_ratio, progress=progress)
+                else:
+                    solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
+                                                    intensities=intensities, progress=progress)
                 self._auto_queue.put(("done", solutions))
             except Exception as e:
                 self._auto_queue.put(("error", e))
@@ -836,6 +848,13 @@ class Fitting(ttk.Frame):
         self.B_l_vars[fit].set(round(v["Bl"], 3))
         self.B_u_vars[fit].set(round(v["Bu"], 3))
         self.df_vars[fit].set(round(v["centroid"], 3))
+        other = getattr(self, "_auto_other", None)
+        if other is not None and best.other:
+            # the joint fit also refined the first state
+            o = best.other
+            for name, var in (("Al", self.A_l_vars), ("Au", self.A_u_vars), ("Bl", self.B_l_vars),
+                              ("Bu", self.B_u_vars), ("centroid", self.df_vars)):
+                var[other].set(round(o[name], 3))
         lines = [f"---- Auto start ({best.intensities} intensities) ----",
                  " #   chi2/ndf     A_l     A_u      B_l     B_u  centroid"]
         for i, s in enumerate(solutions, 1):
@@ -846,8 +865,8 @@ class Fitting(ttk.Frame):
         if not self.Au_Al_fix[fit].get():
             lines.append("Tip: if A_u/A_l is known (e.g. from a reference isotope), set A_l and A_u, "
                          "tick 'A_u/A_l Fix' and run Auto start again to rule out mirror solutions.")
-        other = getattr(self, "_auto_other", None)
         if other is not None:
+            lines.append("chi2/ndf is for the joint fit of both states.")
             lines.append(f"Solution 1 loaded into fit {fit}. Tick 'Active' for fits {min(fit, other)} and "
                          f"{max(fit, other)} and press 'Fit Peaks' to fit both states together.")
         else:
