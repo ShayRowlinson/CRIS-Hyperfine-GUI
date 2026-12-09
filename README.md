@@ -310,4 +310,4 @@ Code layout:
 
 ## Contact
 
-For any questions, contact Shay Rowlinson: shayrowlinson@gmail.com or shay.rowlinson@student.manchester.ac.uk
+For any questions, contact Shay Rowlinson: shayrowlinson@gmail.com or shay.rowlinson@manchester.ac.uk
