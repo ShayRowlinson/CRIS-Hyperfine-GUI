@@ -178,14 +178,18 @@ class Fitting(ttk.Frame):
         # --- Buttons ---
         button_frame = ttk.Frame(self)
         button_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8,2))
-        ttk.Button(button_frame, text="Import scan(s)", command=self._import_scan).grid(row=0, column=0, padx=5)
-        ttk.Button(button_frame, text="Fit Peaks", command=self._fit_peaks).grid(row=0, column=1, padx=5)
-        ttk.Button(button_frame, text="Import parameters", command=self._import_parameters).grid(row=0, column=2, padx=10)
-        ttk.Button(button_frame, text="Save fit parameters", command=self._save_fit_parameters).grid(row=0, column=3, padx=5)
-        ttk.Button(button_frame, text="Expand Plot", command=self._expand_plot).grid(row=0, column=4, padx=5)
-        ttk.Button(button_frame, text="Auto start", command=self._auto_start).grid(row=0, column=5, padx=5)
-        ttk.Button(button_frame, text="Compare line shapes", command=self._compare_lineshapes).grid(row=0, column=6, padx=5)
-        ttk.Button(button_frame, text="Clear Fit", command=self._clear_selected_fit).grid(row=0, column=7, padx=5)
+        # Buttons that start or change a fit are disabled while one runs in the background.
+        self._busy_buttons = []
+        for col, (text, command, padx) in enumerate((
+                ("Import scan(s)", self._import_scan, 5), ("Fit Peaks", self._fit_peaks, 5),
+                ("Import parameters", self._import_parameters, 10), ("Save fit parameters", self._save_fit_parameters, 5),
+                ("Expand Plot", self._expand_plot, 5), ("Auto start", self._auto_start, 5),
+                ("Compare line shapes", self._compare_lineshapes, 5), ("Clear Fit", self._clear_selected_fit, 5))):
+            button = ttk.Button(button_frame, text=text, command=command)
+            button.grid(row=0, column=col, padx=padx)
+            if text != "Expand Plot":
+                self._busy_buttons.append(button)
+        self._busy = False
 
     def _render_param_widgets(self):
         """
@@ -278,9 +282,24 @@ class Fitting(ttk.Frame):
         self.fits[fit_num]["fit_x"] = fit_x
         self._plot_data()
 
+    ESTIMATE_DELAY_MS = 120  # redraw the estimate once a slider has been still this long
+
     def _slider_update_estimate(self, fit_num):
-        if self.fits[fit_num]["estimate_visible"]:
+        """Slider moved: redraw the estimate shortly after it stops, not on every tick."""
+        if not self.fits[fit_num]["estimate_visible"]:
+            return
+        pending = getattr(self, "_estimate_after", {})
+        if pending.get(fit_num):
+            self.after_cancel(pending[fit_num])
+        pending[fit_num] = self.after(self.ESTIMATE_DELAY_MS, self._delayed_estimate, fit_num)
+        self._estimate_after = pending
+
+    def _delayed_estimate(self, fit_num):
+        self._estimate_after[fit_num] = None
+        try:
             self._update_estimate(fit_num)
+        except (tk.TclError, ValueError):
+            pass  # a half-typed number in an entry box: wait for the next change
 
     def _import_scan(self):
         path = filedialog.askopenfilename(title="Select binned scan CSV", filetypes=[("CSV", "*.csv")])
@@ -316,6 +335,7 @@ class Fitting(ttk.Frame):
             # a fit of the previous scan must not be saved, or subtracted by Auto start, for this one
             self.fits[fit_num]["last_fit_hfs"] = None
             self.fits[fit_num]["fit_stats"] = None
+            self.fits[fit_num]["diagnostics"] = None
         self._update_fit_results_box()
         self._plot_data()
         for fit_num in (1,2):
@@ -374,21 +394,20 @@ class Fitting(ttk.Frame):
             hfs_fitting.apply_constraints(hfs, fit_num, fix=fix, A_ratio=A_ratio, B_ratio=B_ratio)
             active_models[fit_num] = hfs
 
+        for hfs in active_models.values():
+            hfs_fitting.set_bounds(hfs, x)
         repr_bkg = self.background_vars[fits_to_run[0]].get()
+        names = " and ".join(str(n) for n in fits_to_run)
+        self._show_auto_text(f"Fitting fit {names}...\n")
 
-        try:
-            f, datasource, report = hfs_fitting.fit_spectrum(
-                x, y, yerr, list(active_models.values()), repr_bkg)
-            if not hfs_fitting.uncertainties_estimated(report):
-                for fit_num in fits_to_run:
-                    messagebox.showwarning(
-                        "Uncertainties Not Estimated",
-                        f"Warning: uncertainties could not be estimated for fit {fit_num}.\nCheck parameter values and try again."
-                    )
-        except Exception as e:
-            messagebox.showerror("Fitting Error", f"An error occurred during fitting:\n{e}")
-            return
+        def job(progress):
+            return hfs_fitting.fit_spectrum(x, y, yerr, list(active_models.values()), repr_bkg)
 
+        self._run_in_background(job, lambda result: self._fit_done(fits_to_run, active_models, x, *result),
+                                "Fitting error")
+
+    def _fit_done(self, fits_to_run, active_models, x, f, datasource, report):
+        """Show a finished fit (runs on the GUI thread)."""
         fit_x = np.linspace(x.min(), x.max(), 500)
         background = hfs_fitting.fitted_background(datasource)
         # residuals use the full model (all fits + background) at the data points
@@ -407,9 +426,13 @@ class Fitting(ttk.Frame):
         for fit_num in fits_to_run:
             self._load_fitted_values(fit_num, active_models[fit_num], background)
 
+        diagnostics = hfs_fitting.fit_diagnostics(f, report)
+        for fit_num in fits_to_run:
+            self.fits[fit_num]["diagnostics"] = diagnostics
         self._plot_data()
         self._update_fit_results_box()
-        messagebox.showinfo("Fit finished", "Fit(s) finished! Select 'Expand Plot' for residuals.")
+        if diagnostics:
+            messagebox.showwarning("Check this fit", "\n\n".join(diagnostics))
 
     def _collect_fit_params(self, fit_num):
         """Collects all fit parameter values from GUI for fit_num (1 or 2)."""
@@ -659,6 +682,7 @@ class Fitting(ttk.Frame):
         self.fits[self.selected_fit]["fit_curve"] = None
         self.fits[self.selected_fit]["last_fit_hfs"] = None
         self.fits[self.selected_fit]["fit_stats"] = None
+        self.fits[self.selected_fit]["diagnostics"] = None
         self.model_at_data = None
         self._update_fit_results_box()
         self._plot_data()
@@ -681,6 +705,8 @@ class Fitting(ttk.Frame):
                 free = p.vary or bool(p.expr)
                 unc_text = f" +/- {unc:.3g}" if free and isinstance(unc, (int, float)) and np.isfinite(unc) else ""
                 self.fit_results_box.insert(tk.END, f"{k:12s}: {p.value:.5g}{unc_text}\n")
+            for note in self.fits[fit].get("diagnostics") or []:
+                self.fit_results_box.insert(tk.END, f"! {note}\n")
         else:
             self.fit_results_box.insert(tk.END, "No fit result for selected fit yet.")
         self.fit_results_box.config(state='disabled')
@@ -719,29 +745,14 @@ class Fitting(ttk.Frame):
         params = self._collect_fit_params(fit)
         fix, A_ratio, B_ratio = self._fit_inputs(fit)
         x, y, yerr = self._spectrum()
-        self._compare_queue = queue.Queue()
         self._show_auto_text(f"Comparing line shapes for fit {fit} from the current values...\n")
 
-        def worker():
-            try:
-                rows = hfs_fitting.compare_lineshapes(x, y, yerr, params, fit, fix=fix,
-                                                      A_ratio=A_ratio, B_ratio=B_ratio)
-                self._compare_queue.put(("done", rows))
-            except Exception as e:
-                self._compare_queue.put(("error", e))
+        def job(progress):
+            return hfs_fitting.compare_lineshapes(x, y, yerr, params, fit, fix=fix, A_ratio=A_ratio, B_ratio=B_ratio)
 
-        threading.Thread(target=worker, daemon=True).start()
-        self.after(100, self._poll_compare)
+        self._run_in_background(job, self._show_comparison, "Comparison failed")
 
-    def _poll_compare(self):
-        try:
-            kind, payload = self._compare_queue.get_nowait()
-        except queue.Empty:
-            self.after(100, self._poll_compare)
-            return
-        if kind == "error":
-            self._show_auto_text(f"Comparison failed: {payload}\n", append=True)
-            return
+    def _show_comparison(self, payload):
         lines = ["---- Line shapes, best first (lower AIC is better) ----",
                  "model                          chi2/ndf  dAIC  A_l     A_u"]
         for r in payload:
@@ -788,7 +799,6 @@ class Fitting(ttk.Frame):
                                                              ("Bl", self.B_l_fix), ("Bu", self.B_u_fix))
                            if fix_var[other].get()}
             first_A_ratio = self.A_ratio[other] if self.Au_Al_fix[other].get() else None
-        self._auto_queue = queue.Queue()
         self._auto_other = other if has_other else None
         ratio_text = f", A_u/A_l = {A_ratio:.4f}" if A_ratio else ""
         self._show_auto_text(f"Auto start for fit {fit} (I = {I:g}, J = {J_l:g} -> {J_u:g}{ratio_text})...\n")
@@ -797,39 +807,62 @@ class Fitting(ttk.Frame):
                                  f"lines subtracted, and from shifted copies of fit {other} for overlapping lines. "
                                  "Each start is a joint fit of both states.\n", append=True)
 
+        def job(progress):
+            if has_other:
+                return auto_start.second_state(x, y, yerr, first, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
+                                               intensities=intensities, first_fixed=first_fixed,
+                                               first_A_ratio=first_A_ratio, progress=progress)
+            return auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
+                                       intensities=intensities, progress=progress)
+
+        self._run_in_background(job, lambda solutions: self._apply_auto_solutions(fit, solutions),
+                                "Auto start failed")
+
+    # ---------------------------------------------------------------- background jobs
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        for button in self._busy_buttons:
+            button.config(state="disabled" if busy else "normal")
+        self.winfo_toplevel().config(cursor="watch" if busy else "")
+
+    def _run_in_background(self, job, on_done, error_title):
+        """
+        Run job(progress) in a worker thread while the window stays responsive.
+        progress(text) messages and the result come back through a queue that the GUI
+        thread polls (Tk must only be touched from the GUI thread); on_done(result)
+        then runs on the GUI thread. Only one job runs at a time.
+        """
+        if self._busy:
+            return
+        jobs = queue.Queue()
+
         def worker():
             try:
-                progress = lambda m: self._auto_queue.put(("progress", m))  # noqa: E731
-                if has_other:
-                    solutions = auto_start.second_state(x, y, yerr, first, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
-                                                        intensities=intensities, first_fixed=first_fixed,
-                                                        first_A_ratio=first_A_ratio, progress=progress)
-                else:
-                    solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
-                                                    intensities=intensities, progress=progress)
-                self._auto_queue.put(("done", solutions))
-            except Exception as e:
-                self._auto_queue.put(("error", e))
+                jobs.put(("done", job(lambda text: jobs.put(("progress", text)))))
+            except Exception as e:  # shown to the user below
+                jobs.put(("error", e))
 
+        def poll():
+            try:
+                while True:
+                    kind, payload = jobs.get_nowait()
+                    if kind == "progress":
+                        self._show_auto_text(payload + "\n", append=True)
+                        continue
+                    self._set_busy(False)
+                    if kind == "error":
+                        self._show_auto_text(f"{error_title}: {payload}\n", append=True)
+                        messagebox.showerror(error_title, f"{error_title}:\n{payload}")
+                    else:
+                        on_done(payload)
+                    return
+            except queue.Empty:
+                self.after(100, poll)
+
+        self._set_busy(True)
         threading.Thread(target=worker, daemon=True).start()
-        self.after(100, self._poll_auto_start, fit)
-
-    def _poll_auto_start(self, fit):
-        try:
-            while True:
-                kind, payload = self._auto_queue.get_nowait()
-                if kind == "progress":
-                    self._show_auto_text(payload + "\n", append=True)
-                elif kind == "error":
-                    self._show_auto_text(f"Auto start failed: {payload}\n", append=True)
-                    messagebox.showerror("Auto start", f"Auto start failed:\n{payload}")
-                    return
-                else:
-                    self._apply_auto_solutions(fit, payload)
-                    return
-        except queue.Empty:
-            pass
-        self.after(100, self._poll_auto_start, fit)
+        self.after(100, poll)
 
     def _show_auto_text(self, text, append=False):
         self.fit_results_box.config(state='normal')

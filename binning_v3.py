@@ -28,7 +28,6 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from dataclasses import replace
 import binning_pipeline as bp
 import paths
-from Dopplershift_analysis import CM_TO_MHZ
 
 NOISE_MODE_LABELS = {
     "Veto coincident count": "veto",
@@ -425,17 +424,18 @@ class Binning(ttk.Frame):
         """
         try:
             binned, data, D, provenance = bp.bin_scans(jobs, status=self.set_status)
+            hists = bp.event_histograms(data, D)  # heavy part of the plot, kept off the GUI thread
         except Exception as e:
             self._from_worker(self._binning_failed, e)
             return
-        self._from_worker(self._binning_done, binned, data, D, provenance)
+        self._from_worker(self._binning_done, binned, hists, provenance)
 
     def _binning_failed(self, error):
         self.set_status(f"Error during binning: {error}")
         self.set_running_state(False)
         messagebox.showerror("Binning Error", f"Could not bin:\n{error}")
 
-    def _binning_done(self, binned, data, D, provenance):
+    def _binning_done(self, binned, hists, provenance):
         self.binned_data = binned
         self.provenance = provenance
         gates = ", ".join(f"{s['tof_gate_us'][0]:.2f}-{s['tof_gate_us'][1]:.2f} μs" for s in provenance["scans"])
@@ -444,18 +444,17 @@ class Binning(ttk.Frame):
         self.set_status(f"Binned {what}: {provenance['total_counts']} counts in {provenance['n_bins']} bins "
                         f"(TOF gate {gates}). Data may now be exported.")
         self.set_running_state(False)
-        self.plot_results(data, D)
+        self.plot_results(hists)
 
-    def plot_results(self, data, D):
+    def plot_results(self, hists):
         """
         Plot either the hyperfine spectra or the full 3D histogram layout
         """
         import matplotlib.pyplot as plt
         import numpy as np
     
-        # Store for redrawing
-        self.last_data = data
-        self.last_D = D
+        # Store for redrawing (only the small histograms, not every event)
+        self.last_hists = hists
     
         self.fig.clf()
     
@@ -499,20 +498,13 @@ class Binning(ttk.Frame):
         plt.setp(ax_top.get_xticklabels(), visible=False)
         plt.setp(ax_left.get_yticklabels(), visible=False)
     
-        wn = D._wn_channel  # holds the Doppler-shifted wavenumber after binning
-        if 'delta_t' in data.columns and wn in data.columns:
-            valid = (data['delta_t'] > 1) & (data[wn].notna())
-            freq = data.loc[valid, wn] * CM_TO_MHZ
-            transition_frequency = D._transition_wavenumber * CM_TO_MHZ
-            rel_freq = freq - transition_frequency
-            time = data.loc[valid, 'delta_t']
+        h2d = hists["h2d"]
+        if h2d.size:
+            # empty cells left white, as hist2d(cmin=1) did
+            img = ax_main.pcolormesh(hists["freq_edges"], hists["tof_edges"],
+                                     np.ma.masked_less(h2d.T, 1), cmap='Blues')
         else:
-            rel_freq = np.array([])
-            time = np.array([])
-    
-        h, xedges, yedges, img = ax_main.hist2d(
-            rel_freq, time, bins=[75, 100], cmap='Blues', cmin=1
-        )
+            img = ax_main.pcolormesh(np.zeros((1, 1)), cmap='Blues')
         cb = self.fig.colorbar(img, cax=cax)
         cb.set_label("Counts", fontsize=11)
         cb.ax.tick_params(labelsize=9)
@@ -535,10 +527,10 @@ class Binning(ttk.Frame):
         ax_top.tick_params(axis='x', labelbottom=False, which='both')
         ax_top.tick_params(axis='y', labelsize=9)
     
-        if time is not None and len(time) > 0:
+        if len(hists["tof_counts"]):
+            edges = hists["tof_profile_edges"]
             ax_left.hist(
-                time[time > 0],
-                bins=50,
+                edges[:-1], bins=edges, weights=hists["tof_counts"],
                 orientation='horizontal',
                 color='cornflowerblue',
                 edgecolor='navy',
@@ -563,5 +555,5 @@ class Binning(ttk.Frame):
         """
         Redraw the plot if the plot mode has changed.
         """
-        if hasattr(self, "last_data") and hasattr(self, "last_D"):
-            self.plot_results(self.last_data, self.last_D)
+        if getattr(self, "last_hists", None) is not None:
+            self.plot_results(self.last_hists)

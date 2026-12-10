@@ -61,3 +61,39 @@ def test_background_is_shared_between_fits(app):
     f = app.fitting_tab
     f.background_vars[1].set(0.25)
     assert f.background_vars[2].get() == 0.25
+
+
+def test_fit_peaks_runs_in_background(app):
+    import time
+
+    import numpy as np
+    import pandas as pd
+
+    import hfs_fitting
+    f = app.fitting_tab
+    x = np.arange(-3000.0, 3000.0, 10.0)
+    p = dict(I=4.5, J_l=1.5, J_u=0.5, A_l=242.0, A_u=131.0, B_l=450.0, B_u=0.0, df=100.0, scale=8.0,
+             FWHMg=60.0, FWHMl=15.0, intensities="racah")
+    y = hfs_fitting.build_hfs(p, 1).f(x) + 0.05
+    f.data = pd.DataFrame({"x": x, "xerr": 0.0, "y": y * 400, "yerr": np.sqrt(y * 400) + 1, "bunches": 400})
+    f.I_vars[1].set(4.5)
+    f.Jl_var.set(1.5)
+    f.Ju_var.set(0.5)
+    f.intensity_mode[1].set("Racah")
+    for name, var in (("A_l", 240.0), ("A_u", 130.0), ("B_l", 440.0), ("B_u", 0.0)):
+        getattr(f, f"{name}_vars")[1].set(var)
+    f.df_vars[1].set(90.0)
+    f.FWHMg_vars[1].set(60.0)
+    f.FWHMl_vars[1].set(15.0)
+    f.fit1_active.set(True)
+    f.fit2_active.set(False)
+    f._fit_peaks()
+    assert f._busy and str(f._busy_buttons[1]["state"]) == "disabled"   # window free while it fits
+    for _ in range(600):
+        app.update()
+        if not f._busy:
+            break
+        time.sleep(0.02)
+    assert not f._busy and str(f._busy_buttons[1]["state"]) == "normal"
+    assert f.A_l_vars[1].get() == pytest.approx(242.0, abs=1)          # fitted value back in the slider
+    assert f.fits[1]["diagnostics"] == []
