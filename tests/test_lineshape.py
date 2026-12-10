@@ -1,5 +1,4 @@
 """Intensity models, peak shapes and the line-shape comparison (hfs_fitting)."""
-import glob
 import os
 
 import numpy as np

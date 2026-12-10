@@ -1,20 +1,23 @@
-import numpy as np
+import logging
 import os
+
+import numpy as np
 import scipy.constants as csts
-from uncertainties import ufloat as uf
-import uncertainties.unumpy as unumpy
 from scipy.stats import chi2
-from scipy.signal import find_peaks
 from typing import Union
 from numpy.typing import ArrayLike
 import matplotlib.pyplot as plt
 import pandas as pd 
 from interpolate_ISCOOL import filter_ISCOOL
 
+log = logging.getLogger(__name__)
+
 # 1 cm^-1 is c * 100 cm/m = 29979.2458 MHz
 CM_TO_MHZ = 29979.2458
 
-# change the some of the class variables to what you need. This is just for silver
+# Defaults below are for the Sb/Ag analyses this class was written for. The binning
+# pipeline (binning_pipeline.py) sets the experiment values (transition, bin size,
+# calibrations) on each instance from the experiment config, so these rarely need changing.
 class Dopplershift_data:
 
     _signal_ch = 1
@@ -48,7 +51,7 @@ class Dopplershift_data:
     _masses = {}
 
     def __init__(self, mass: int, scan: int, voltage_scanning: bool, wn_channel: str,
-             wn_bounds: list = [0, 1e15], exact_mass: float = None,
+             wn_bounds: tuple = (0, 1e15), exact_mass: float = None,
              data_folder: str = None, save_data_path: str = None, save_fig_path: str = None) -> None:
         """
         Initialises the class to Doppler-shift CRIS data
@@ -110,19 +113,19 @@ class Dopplershift_data:
         '''
         devices_to_concat = []
         for device in devices_to_read.keys():
-            device_path = path + device + '_ds.csv' 
-            try:
-                temp_data = pd.read_csv(device_path, sep = ';', header = None, names = devices_to_read[device])
-                temp_data.drop(labels = ['offset'], axis = 1, inplace = True)
-                devices_to_concat.append(temp_data)
-                self._loaded_devices[device] = True
-            except:
+            device_path = os.path.join(path, device + '_ds.csv')
+            if not os.path.isfile(device_path):
+                # most scans do not record every device, so this is normal
                 self._loaded_devices[device] = False
-                print(device + ' file is missing')
-        try:
-            data = pd.concat(devices_to_concat)
-        except:
-            raise RuntimeError('Either the mass/scan combination is wrong or the path is wrong')
+                log.debug("%s is not in %s", device + '_ds.csv', path)
+                continue
+            temp_data = pd.read_csv(device_path, sep = ';', header = None, names = devices_to_read[device])
+            temp_data.drop(labels = ['offset'], axis = 1, inplace = True)
+            devices_to_concat.append(temp_data)
+            self._loaded_devices[device] = True
+        if not devices_to_concat:
+            raise FileNotFoundError(f"No CRIS data files (*_ds.csv) found in {path}")
+        data = pd.concat(devices_to_concat)
         data['voltage'] = np.zeros(len(data['timestamp']))
         data['timestamp_copy'] = data['timestamp']
         data = data.set_index(['timestamp'])
@@ -134,12 +137,9 @@ class Dopplershift_data:
         # just use the interpolation, filter or average
         for device_values in devices_to_read.values():
             for column in device_values:
-                if column not in ['bunch_no','events_per_bunch','delta_t']: # do not fill in these values since then you make up data
-                    try:
-                        data[column] = data[column].ffill()
-                        data[column] = data[column].bfill()
-                    except:
-                        pass
+                # do not fill in these values since then you make up data
+                if column not in ['bunch_no','events_per_bunch','delta_t'] and column in data.columns:
+                    data[column] = data[column].ffill().bfill()
         data = data.dropna()
         if self._loaded_devices['tagger']:
             data['delta_t'] = data['delta_t'] / 2000 # convert delta_t to microseconds
@@ -332,7 +332,7 @@ class Dopplershift_data:
         elif method.lower() == 'savgol': 
             data.loc[data['iscool_voltage'] > 0, 'iscool_voltage'] = filter_ISCOOL(self._DATA_FOLDER[:-1], self.mass_range, filename = filename, ISCOOL_voltage_multiplier = ISCOOL_voltage_multiplier, method = 'savgol', **args)(data['timestamp_copy'])
         else:
-            raise RuntimeError('Not yet implemented, implement the filter u want urself, u lazy fk')
+            raise ValueError(f"Unknown ISCOOL filter '{method}': use 'avg', 'spline_iscool' or 'savgol'")
         return data
 
     def calibrate_CRIS_voltagemeter(self, data: pd.DataFrame, calibration_factor: float = 1) -> pd.DataFrame:
@@ -349,18 +349,18 @@ class Dopplershift_data:
         pd.DataFrame
         '''
         if self._voltage_scanning:
-            try:
-                data.loc[data['cec_measured_voltage'] > -999999, 'cec_measured_voltage'] = data['cec_measured_voltage']*1000*calibration_factor #because voltage divider
-                data.loc[data['voltage'] > -999999, 'voltage'] = data['iscool_voltage'] - data['cec_measured_voltage']
-            except:
+            if 'cec_measured_voltage' not in data.columns:
                 raise RuntimeError('No cec_voltage file loaded, change voltage_scanning to False')
+            data.loc[data['cec_measured_voltage'] > -999999, 'cec_measured_voltage'] = data['cec_measured_voltage']*1000*calibration_factor #because voltage divider
+            data.loc[data['voltage'] > -999999, 'voltage'] = data['iscool_voltage'] - data['cec_measured_voltage']
         else:
             data.loc[data['voltage'] > -999999, 'voltage'] = data['iscool_voltage']
         return data
 
     def apply_wavenumber_correction(self, data: pd.DataFrame) -> pd.DataFrame:
         '''Apply wavenumber correction on each wavenumber channel with HeNe reference or diode reference.
-        Prints warning message if correction is larger than 100 1/cm or if the reference channel is not valid
+        Logs a warning if the correction is larger than 100 1/cm; raises ValueError for an unknown reference.
+        (The binning pipeline uses binning_pipeline.apply_reference_correction instead.)
 
         Parameters
         ----------
@@ -375,10 +375,9 @@ class Dopplershift_data:
         elif self._reference.lower() == 'hene':
             correction = data[self._ref_channel] - self.hene_wavenumber
         else:
-            correction = 0
-            print('you did not choose a valid reference option')
-        if np.all(correction > 100):
-            print('DIODE CORRECTION BIGGER THAN 100 /CM. Reference diode wavenumber might be off')
+            raise ValueError(f"Unknown wavemeter reference '{self._reference}': use 'diode' or 'hene'")
+        if np.any(np.abs(correction) > 100):
+            log.warning('Wavemeter correction bigger than 100 /cm: the reference wavenumber might be off')
         for name in self._devices['wavemeter'][2:]: # [2:] because we do not use timestamp or offset here
             if name != self._ref_channel:
                 data.loc[data[name] > -999999, name] = data[name] - correction
@@ -478,7 +477,7 @@ class Dopplershift_data:
         df['yerr'] = np.sqrt(df['y'])
         df['bunches'] = ([len(array) for array in list(groups['timestamp_copy'].unique())])
         df = df.sort_values(by = ['x']) # put it in dataframe and sort by x for convenience but it is not needed at all
-        yerr_h, yerr_l = (self.poisson_interval_high(df['y'])-df['y']),(df['y'] - self.poisson_interval_low(df['y']))
+        yerr_h = self.poisson_interval_high(df['y']) - df['y']  # upper 68% Poisson interval
         df['yerr'] = yerr_h
         df['median_scan_time'] = np.median(data['timestamp_copy'])
         return df
@@ -519,7 +518,7 @@ class Dopplershift_data:
         df['yerr'] = np.sqrt(df['y'])
         df['bunches'] = ([len(array) for array in list(groups['bunch_no'].unique())])
         df = df.sort_values(by = ['x']) # put it in dataframe and sort by x for convenience but it is not needed at all
-        yerr_h, yerr_l = (self.poisson_interval_high(df['y'])-df['y']),(df['y'] - self.poisson_interval_low(df['y']))
+        yerr_h = self.poisson_interval_high(df['y']) - df['y']  # upper 68% Poisson interval
         df['yerr'] = yerr_h
         df['median_scan_time'] = np.median(data['timestamp_copy'])
         return df
@@ -557,7 +556,7 @@ class Dopplershift_data:
         df['yerr'] = np.sqrt(df['y'])
         df['bunches'] = ([len(array) for array in list(groups['bunch_no'].unique())])
         df = df.sort_values(by = ['x']) # put it in dataframe and sort by x for convenience but it is not needed at all
-        yerr_h, yerr_l = (self.poisson_interval_high(df['y'])-df['y']),(df['y'] - self.poisson_interval_low(df['y']))
+        yerr_h = self.poisson_interval_high(df['y']) - df['y']  # upper 68% Poisson interval
         df['yerr'] = yerr_h
         df['median_scan_time'] = np.median(data['timestamp_copy'])
         return df
@@ -607,7 +606,7 @@ class Dopplershift_data:
         df['yerr'] = np.sqrt(df['y'])
         df['bunches'] = ([len(array) for array in list(groups['y'])])
         df = df.sort_values(by = ['x']) # put it in dataframe and sort by x for convenience but it is not needed at all
-        yerr_h, yerr_l = (self.poisson_interval_high(df['y'])-df['y']),(df['y'] - self.poisson_interval_low(df['y']))
+        yerr_h = self.poisson_interval_high(df['y']) - df['y']  # upper 68% Poisson interval
         df['yerr'] = yerr_h
         df['median_scan_time'] = np.median(data['timestamp_copy'])
         return df

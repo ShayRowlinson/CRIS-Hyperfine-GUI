@@ -21,11 +21,9 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import numpy as np
 
+import paths
 from moments import compute_moments
 
-# Data folders (References, Elements, <Element>_Results) live next to the code,
-# whatever folder the program is started from.
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 class Moments(ttk.Frame):
@@ -173,14 +171,25 @@ class Moments(ttk.Frame):
         ttk.Button(btn_frame, text="Export moments", command=self.export_moments).grid(row=0, column=0)
         
     def _uf(self, val, err=0.0):
-        try:
-            v = float(val)
-            e = float(err) if err not in (None, "", "nan") else 0.0
-            if e < 0 or not (e == e):  # NaN/<0 guard
-                e = 0.0
-            return ufloat(v, e)
-        except Exception:
-            return ufloat(0.0, 0.0)
+        """
+        Value with uncertainty from CSV cells. An empty value counts as 0 (eg. B = 0 for
+        J = 1/2); an empty, negative or NaN uncertainty counts as 0. Text that is not a
+        number raises ValueError, so a typo is reported instead of read as 0.
+        """
+        def number(x, what):
+            if x is None or (isinstance(x, str) and x.strip() in ("", "nan")):
+                return 0.0
+            try:
+                return float(x)
+            except (TypeError, ValueError):
+                raise ValueError(f"{what} '{x}' is not a number") from None
+        v = number(val, "Value")
+        if v != v:  # NaN
+            v = 0.0
+        e = number(err, "Uncertainty")
+        if e < 0 or e != e:
+            e = 0.0
+        return ufloat(v, e)
 
 
     def load_reference(self):
@@ -192,7 +201,7 @@ class Moments(ttk.Frame):
         if not elem or not mass:
             messagebox.showerror("Missing Input", "Enter both element and mass number for reference isotope.")
             return
-        path = os.path.join(BASE_DIR, "References", f"{elem}_{mass}.csv")
+        path = os.path.join(paths.references_dir(), f"{elem}_{mass}.csv")
         try:
             df = pd.read_csv(path)
             row = df.iloc[0]
@@ -235,7 +244,7 @@ class Moments(ttk.Frame):
             messagebox.showerror("Missing Input", "Enter element, mass, and scan number for target scan.")
             return
         # Load scan fit parameters
-        path = os.path.join(BASE_DIR, f"{elem.capitalize()}_Results", str(mass), "Saved_Parameters.csv")
+        path = os.path.join(paths.results_dir(elem, mass), "Saved_Parameters.csv")
         try:
             df = pd.read_csv(path)
             required_cols = ["scan", "A_l", "A_u", "B_l", "B_u"]
@@ -341,7 +350,7 @@ class Moments(ttk.Frame):
         Extract nuclear spin I for the isotope from Elements/{Element}.csv for given mass number.
         """
         # Load from ./Elements/{Element}.csv, get I for mass number
-        path = os.path.join(BASE_DIR, "Elements", f"{elem.capitalize()}.csv")
+        path = os.path.join(paths.elements_dir(), f"{elem.capitalize()}.csv")
         df = pd.read_csv(path)
         match = df[df['Mass'] == int(mass)]
         if match.empty:
@@ -382,7 +391,7 @@ class Moments(ttk.Frame):
                 messagebox.showerror("No moments", "Calculate moments before exporting.")
                 return
     
-            save_dir = os.path.join(BASE_DIR, f"{elem.capitalize()}_Results", str(mass))
+            save_dir = paths.results_dir(elem, mass)
             os.makedirs(save_dir, exist_ok=True)
             save_path = os.path.join(save_dir, "Saved_moments.csv")
     
@@ -428,7 +437,7 @@ class Moments(ttk.Frame):
             return
     
         # Find ./<Element>_Results/<mass>/Saved_moments.csv
-        elem_dir = os.path.join(BASE_DIR, f"{element.capitalize()}_Results")
+        elem_dir = paths.results_dir(element)
         if not os.path.exists(elem_dir):
             messagebox.showerror("Not found", f"No results directory for {element}")
             return
@@ -439,6 +448,7 @@ class Moments(ttk.Frame):
         Q_l_means, Q_l_errs = [], []
         Q_u_means, Q_u_errs = [], []
     
+        skipped = []
         for sub in sorted(os.listdir(elem_dir), key=lambda x: int(x) if x.isdigit() else 999999):
             subdir = os.path.join(elem_dir, sub)
             if not os.path.isdir(subdir):
@@ -448,21 +458,23 @@ class Moments(ttk.Frame):
                 continue
             try:
                 df = pd.read_csv(csv_path)
-                # For each moment type, collect all values & errors, then weighted mean
-                for col, errcol, collect, collect_err in [
-                    ("mu_l", "mu_l_err", mu_l_means, mu_l_errs),
-                    ("mu_u", "mu_u_err", mu_u_means, mu_u_errs),
-                    ("Q_l",  "Q_l_err",  Q_l_means,  Q_l_errs),
-                    ("Q_u",  "Q_u_err",  Q_u_means,  Q_u_errs)
-                ]:
-                    vals = pd.to_numeric(df[col], errors='coerce')
-                    errs = pd.to_numeric(df[errcol], errors='coerce')
-                    mean, err = weighted_mean_and_err(vals, errs)
-                    collect.append(mean)
-                    collect_err.append(err)
-                mass_list.append(int(sub))
-            except Exception as e:
-                print(f"Error loading {csv_path}: {e}")
+                # For each moment type, the weighted mean of all scans. Work out all four
+                # first, so a broken file cannot leave the lists out of step.
+                results = [weighted_mean_and_err(pd.to_numeric(df[col], errors='coerce'),
+                                                 pd.to_numeric(df[f"{col}_err"], errors='coerce'))
+                           for col in ("mu_l", "mu_u", "Q_l", "Q_u")]
+                mass = int(sub)
+            except (OSError, ValueError, KeyError) as e:
+                skipped.append(f"{csv_path}: {e}")
+                continue
+            for (mean, err), collect, collect_err in zip(
+                    results, (mu_l_means, mu_u_means, Q_l_means, Q_u_means),
+                    (mu_l_errs, mu_u_errs, Q_l_errs, Q_u_errs)):
+                collect.append(mean)
+                collect_err.append(err)
+            mass_list.append(mass)
+        if skipped:
+            messagebox.showwarning("Some files skipped", "Could not read:\n" + "\n".join(skipped))
     
         if not mass_list:
             messagebox.showinfo("No Data", f"No isotopes with Saved_moments.csv found for {element}.")

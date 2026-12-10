@@ -22,6 +22,8 @@ matplotlib.use("TkAgg")
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
+import paths
+
 class CentroidPlot(ttk.Frame):
     """
     Plotting centroid frequency vs scan number for chosen isotope.
@@ -75,9 +77,7 @@ class CentroidPlot(ttk.Frame):
             messagebox.showerror("Error", "Element and mass number required.")
             return
     
-        root_dir = os.path.dirname(os.path.abspath(__file__))
-        save_dir = os.path.join(root_dir, f"{element.capitalize()}_Results", str(mass))
-        save_path = os.path.join(save_dir, "Saved_Parameters.csv")
+        save_path = os.path.join(paths.results_dir(element, mass), "Saved_Parameters.csv")
     
         if not os.path.exists(save_path):
             messagebox.showerror("Not found", f"No saved parameters found for {element}-{mass} at:\n{save_path}")
@@ -98,10 +98,7 @@ class CentroidPlot(ttk.Frame):
             centroid_y = df['centroid'].astype(float).to_numpy()
             centroid_err = None
             if 'centroid_err' in df.columns:
-                try:
-                    centroid_err = pd.to_numeric(df['centroid_err'], errors='coerce').to_numpy()
-                except:
-                    centroid_err = None
+                centroid_err = pd.to_numeric(df['centroid_err'], errors='coerce').to_numpy()
     
             # Plot 
             self.ax.clear()

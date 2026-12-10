@@ -29,6 +29,7 @@ from matplotlib.figure import Figure
 import threading
 import queue
 import auto_start
+import paths
 
 DEFAULT_J_L = 1.5
 INTENSITY_CHOICES = ("Racah", "Saturation", "Free")
@@ -267,9 +268,7 @@ class Fitting(ttk.Frame):
             self.fits[fit_num]["estimate_curve"] = None
             self._plot_data()
             return
-        x_data = self.data['x'].to_numpy()
-        y_data = (self.data['y'] / self.data['bunches']).to_numpy()
-        yerr_data = (self.data['yerr'] / self.data['bunches']).to_numpy()
+        x_data, _, _ = self._spectrum()
         params = self._collect_fit_params(fit_num)
         
         hfs = hfs_fitting.build_hfs(params, fit_num)
@@ -314,6 +313,10 @@ class Fitting(ttk.Frame):
             self.fits[fit_num]["fit_curve"] = None
             self.fits[fit_num]["estimate_curve"] = None
             self.fits[fit_num]["fit_x"] = None
+            # a fit of the previous scan must not be saved, or subtracted by Auto start, for this one
+            self.fits[fit_num]["last_fit_hfs"] = None
+            self.fits[fit_num]["fit_stats"] = None
+        self._update_fit_results_box()
         self._plot_data()
         for fit_num in (1,2):
             if self.fits[fit_num]["estimate_visible"]:
@@ -326,9 +329,7 @@ class Fitting(ttk.Frame):
             self.ax.set_title("No scan loaded.")
             self.canvas.draw()
             return
-        x = self.data['x'].to_numpy()
-        y = (self.data['y'] / self.data['bunches']).to_numpy()
-        yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
+        x, y, yerr = self._spectrum()
         self.ax.errorbar(x, y, yerr=yerr, fmt='o', color='red', markersize=2, ecolor='k', capsize=2, label='Data')
         
         colors = {1: 'green', 2: 'purple'}
@@ -363,9 +364,7 @@ class Fitting(ttk.Frame):
             messagebox.showinfo("No fit active", "Please activate at least one fit.")
             return
         
-        x = self.data['x'].to_numpy()
-        y = (self.data['y'] / self.data['bunches']).to_numpy()
-        yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
+        x, y, yerr = self._spectrum()
 
         active_models = {}
         for fit_num in fits_to_run:
@@ -386,7 +385,6 @@ class Fitting(ttk.Frame):
                         "Uncertainties Not Estimated",
                         f"Warning: uncertainties could not be estimated for fit {fit_num}.\nCheck parameter values and try again."
                     )
-            print(report)
         except Exception as e:
             messagebox.showerror("Fitting Error", f"An error occurred during fitting:\n{e}")
             return
@@ -442,8 +440,7 @@ class Fitting(ttk.Frame):
             messagebox.showerror("Error", "Please provide both element symbol and mass number.")
             return
     
-        elements_folder = os.path.join(os.path.dirname(__file__), "Elements")
-        csv_path = os.path.join(elements_folder, f"{element.capitalize()}.csv")
+        csv_path = os.path.join(paths.elements_dir(), f"{element.capitalize()}.csv")
         if not os.path.exists(csv_path):
             messagebox.showerror("Error", f"No data file found for {element} at {csv_path}")
             return
@@ -526,8 +523,7 @@ class Fitting(ttk.Frame):
             messagebox.showerror("Invalid input", "Scan number must be an integer.")
             return
         
-        root_dir = os.path.dirname(os.path.abspath(__file__))
-        save_dir = os.path.join(root_dir, f"{element.capitalize()}_Results", str(mass))
+        save_dir = paths.results_dir(element, mass)
         os.makedirs(save_dir, exist_ok=True)
         save_path = os.path.join(save_dir, "Saved_Parameters.csv")
         
@@ -605,9 +601,7 @@ class Fitting(ttk.Frame):
         any_fit = any(self.fits[fit_num]["fit_curve"] is not None for fit_num in (1,2))
         axs = fig.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [3, 1]}) if any_fit else [fig.subplots()]
         ax_main = axs[0]
-        x = self.data['x'].to_numpy()
-        y = (self.data['y'] / self.data['bunches']).to_numpy()
-        yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
+        x, y, yerr = self._spectrum()
         ax_main.errorbar(x, y, yerr=yerr, fmt='o', color='red', markersize=2, ecolor='k', capsize=2, label='Data')
         colors = {1: 'green', 2: 'purple'}
         for fit_num in (1,2):
@@ -663,7 +657,10 @@ class Fitting(ttk.Frame):
         
     def _clear_selected_fit(self):
         self.fits[self.selected_fit]["fit_curve"] = None
+        self.fits[self.selected_fit]["last_fit_hfs"] = None
+        self.fits[self.selected_fit]["fit_stats"] = None
         self.model_at_data = None
+        self._update_fit_results_box()
         self._plot_data()
 
     def _update_fit_results_box(self):
@@ -688,6 +685,13 @@ class Fitting(ttk.Frame):
             self.fit_results_box.insert(tk.END, "No fit result for selected fit yet.")
         self.fit_results_box.config(state='disabled')
             
+    def _spectrum(self):
+        """x (MHz), counts per bunch and its uncertainty, from the imported scan."""
+        x = self.data['x'].to_numpy(dtype=float)
+        y = (self.data['y'] / self.data['bunches']).to_numpy(dtype=float)
+        yerr = (self.data['yerr'] / self.data['bunches']).to_numpy(dtype=float)
+        return x, y, yerr
+
     def _sidepeak_count(self, fit_num):
         try:
             return max(0, int(self.sidepeaks[fit_num].get()))
@@ -714,9 +718,7 @@ class Fitting(ttk.Frame):
         fit = self.selected_fit
         params = self._collect_fit_params(fit)
         fix, A_ratio, B_ratio = self._fit_inputs(fit)
-        x = self.data['x'].to_numpy()
-        y = (self.data['y'] / self.data['bunches']).to_numpy()
-        yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
+        x, y, yerr = self._spectrum()
         self._compare_queue = queue.Queue()
         self._show_auto_text(f"Comparing line shapes for fit {fit} from the current values...\n")
 
@@ -774,18 +776,37 @@ class Fitting(ttk.Frame):
         # A locked A_u/A_l ratio (e.g. from a reference isotope) removes mirror solutions.
         A_ratio = self.A_ratio[fit] if self.Au_Al_fix[fit].get() else None
         intensities = "saturation" if self.intensity_mode[fit].get() == "Saturation" else "racah"
-        x = self.data['x'].to_numpy()
-        y = (self.data['y'] / self.data['bunches']).to_numpy()
-        yerr = (self.data['yerr'] / self.data['bunches']).to_numpy()
+        x, y, yerr = self._spectrum()
+        # Isomer: if the other fit already has a result, its lines are subtracted first,
+        # so the search only sees the peaks it leaves unexplained.
+        other = 2 if fit == 1 else 1
+        has_other = self.fits[other]["last_fit_hfs"] is not None
+        if has_other:
+            # the sliders hold the other fit's fitted values (they are written back after a fit)
+            first = self._collect_fit_params(other)
+            first_fixed = {name: True for name, fix_var in (("Al", self.A_l_fix), ("Au", self.A_u_fix),
+                                                             ("Bl", self.B_l_fix), ("Bu", self.B_u_fix))
+                           if fix_var[other].get()}
+            first_A_ratio = self.A_ratio[other] if self.Au_Al_fix[other].get() else None
         self._auto_queue = queue.Queue()
+        self._auto_other = other if has_other else None
         ratio_text = f", A_u/A_l = {A_ratio:.4f}" if A_ratio else ""
         self._show_auto_text(f"Auto start for fit {fit} (I = {I:g}, J = {J_l:g} -> {J_u:g}{ratio_text})...\n")
+        if has_other:
+            self._show_auto_text(f"Second state (e.g. an isomer) next to fit {other}: searching with fit {other}'s "
+                                 f"lines subtracted, and from shifted copies of fit {other} for overlapping lines. "
+                                 "Each start is a joint fit of both states.\n", append=True)
 
         def worker():
             try:
-                solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
-                                                intensities=intensities,
-                                                progress=lambda m: self._auto_queue.put(("progress", m)))
+                progress = lambda m: self._auto_queue.put(("progress", m))  # noqa: E731
+                if has_other:
+                    solutions = auto_start.second_state(x, y, yerr, first, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
+                                                        intensities=intensities, first_fixed=first_fixed,
+                                                        first_A_ratio=first_A_ratio, progress=progress)
+                else:
+                    solutions = auto_start.auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio,
+                                                    intensities=intensities, progress=progress)
                 self._auto_queue.put(("done", solutions))
             except Exception as e:
                 self._auto_queue.put(("error", e))
@@ -827,6 +848,13 @@ class Fitting(ttk.Frame):
         self.B_l_vars[fit].set(round(v["Bl"], 3))
         self.B_u_vars[fit].set(round(v["Bu"], 3))
         self.df_vars[fit].set(round(v["centroid"], 3))
+        other = getattr(self, "_auto_other", None)
+        if other is not None and best.other:
+            # the joint fit also refined the first state
+            o = best.other
+            for name, var in (("Al", self.A_l_vars), ("Au", self.A_u_vars), ("Bl", self.B_l_vars),
+                              ("Bu", self.B_u_vars), ("centroid", self.df_vars)):
+                var[other].set(round(o[name], 3))
         lines = [f"---- Auto start ({best.intensities} intensities) ----",
                  " #   chi2/ndf     A_l     A_u      B_l     B_u  centroid"]
         for i, s in enumerate(solutions, 1):
@@ -837,7 +865,15 @@ class Fitting(ttk.Frame):
         if not self.Au_Al_fix[fit].get():
             lines.append("Tip: if A_u/A_l is known (e.g. from a reference isotope), set A_l and A_u, "
                          "tick 'A_u/A_l Fix' and run Auto start again to rule out mirror solutions.")
-        lines.append("Solution 1 loaded into the fit. Press 'Fit Peaks' to refine.")
+        if other is not None:
+            lines.append("chi2/ndf is for the joint fit of both states.")
+            lines.append(f"Solution 1 loaded into fit {fit}. Tick 'Active' for fits {min(fit, other)} and "
+                         f"{max(fit, other)} and press 'Fit Peaks' to fit both states together.")
+        else:
+            lines.append("Solution 1 loaded into the fit. Press 'Fit Peaks' to refine.")
+        if other is None and fit == 1:
+            lines.append("Isomer in the spectrum? Fit the strongest state first, then run Auto start "
+                         "on the other fit: the first state's lines are subtracted.")
         self._show_auto_text("\n".join(lines) + "\n")
         if self.fits[fit]["estimate_visible"]:
             self._update_estimate(fit)

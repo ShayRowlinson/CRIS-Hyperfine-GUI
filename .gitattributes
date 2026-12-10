@@ -1,0 +1,11 @@
+# Store text files with LF line endings; Git converts them to the platform's
+# endings on checkout. Stops whole-file diffs when a file is saved on Windows.
+* text=auto
+*.py text
+*.md text
+*.toml text
+*.csv text
+*.yml text
+*.png binary
+*.pkl binary
+*.rar binary

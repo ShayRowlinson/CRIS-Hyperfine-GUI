@@ -20,7 +20,6 @@ import tkinter as tk
 from tkinter import ttk, filedialog, StringVar, messagebox
 import threading
 import queue
-import pandas as pd
 import matplotlib
 from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec
@@ -28,6 +27,7 @@ matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from dataclasses import replace
 import binning_pipeline as bp
+import paths
 from Dopplershift_analysis import CM_TO_MHZ
 
 NOISE_MODE_LABELS = {
@@ -191,7 +191,7 @@ class Binning(ttk.Frame):
 
     def load_config(self):
         path = filedialog.askopenfilename(
-            title="Load experiment config", initialdir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs"),
+            title="Load experiment config", initialdir=paths.CONFIGS_DIR,
             filetypes=[("Experiment config", "*.toml")])
         if not path:
             return
@@ -209,7 +209,7 @@ class Binning(ttk.Frame):
             return
         path = filedialog.asksaveasfilename(
             title="Save experiment config", defaultextension=".toml",
-            initialdir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs"),
+            initialdir=paths.CONFIGS_DIR,
             filetypes=[("Experiment config", "*.toml")])
         if path:
             bp.save_config(replace(cfg, name=os.path.splitext(os.path.basename(path))[0]), path)
@@ -287,8 +287,7 @@ class Binning(ttk.Frame):
         """
         Find the exact mass from elements CSV for dopplershifting
         """
-        elements_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Elements")
-        return bp.exact_mass_from_elements(element, mass_number, elements_folder)
+        return bp.exact_mass_from_elements(element, mass_number, paths.elements_dir())
 
     def _job_from_fields(self):
         """

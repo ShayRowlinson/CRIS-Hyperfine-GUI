@@ -16,6 +16,12 @@ Automatic starting values for hyperfine fits, without any user guesses.
 
 Returning several ranked solutions, not one, lets the user see when a spectrum is
 ambiguous. Nothing here imports tkinter.
+
+Isomers: fit the strongest state first, then call second_state(). It searches the
+spectrum with the first state's fitted lines subtracted (auto_fit with other_state),
+and also starts from copies of the first state with A and the centroid nudged, which
+finds a second state whose lines almost all overlap the first. Every start is refined
+by a joint fit of both states, and the joint fits are ranked by chi-square.
 """
 
 import itertools
@@ -363,6 +369,7 @@ class Solution:
     intensities: str
     start: dict = field(default_factory=dict)
     shape: dict = field(default_factory=dict)  # fitted line-shape parameters, e.g. {"Saturation": 2.1}
+    other: dict = field(default_factory=dict)  # second_state(): the first state's values in the joint fit
 
 
 def _params_dict(I, J_l, J_u, values, scale, fwhm, intensities, shape=None):
@@ -407,7 +414,7 @@ def staged_fit(x, y, yerr, I, J_l, J_u, values, fixed=None, intensities="racah",
 
 
 def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, A_ratio=None, exclude=None,
-             intensities="racah"):
+             intensities="racah", other_state=None):
     """Search for starting values and fit the best candidates.
 
     Fits use Racah intensities (or 'saturation', one extra parameter), which makes the line
@@ -415,9 +422,19 @@ def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, 
     equally well). If the measured intensities lean towards saturation, a mirror solution can
     fit better than the right one; a known A_ratio (A_u/A_l, e.g. from a reference isotope)
     rules those out.
+
+    other_state: for a second state (an isomer) in the same spectrum, the first state's
+    fitted lines at x, without background. They are subtracted first, so the search and
+    the fits see only what the first state does not explain.
+
     Returns solutions sorted by chi-square, best first, with duplicates removed.
     """
     x, y, yerr = (np.asarray(a, float) for a in (x, y, yerr))
+    if other_state is not None:
+        other_state = np.asarray(other_state, float)
+        if other_state.shape != y.shape:
+            raise ValueError("other_state must hold one value per data point")
+        y = y - other_state
     n_freq = len(np.unique(np.round(x, 3)))
     if n_freq < MIN_SCAN_POINTS:
         raise RuntimeError(f"The file holds only {n_freq} distinct frequenc{'y' if n_freq == 1 else 'ies'}, "
@@ -455,3 +472,81 @@ def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, 
             unique.append(s)
     return unique[:n_solutions]
 
+
+
+# ---------------------------------------------------------------- second state (isomer)
+
+OVERLAP_A_FACTORS = (0.94, 0.97, 1.03, 1.06)
+OVERLAP_SHIFTS_FWHM = (-1.5, -0.75, 0.75, 1.5)
+
+
+def second_state(x, y, yerr, first, I, J_l, J_u, fixed=None, A_ratio=None, intensities="racah",
+                 first_fixed=None, first_A_ratio=None, n_solutions=5, progress=None):
+    """Starting values for a second state (e.g. an isomer) next to an already fitted first state.
+
+    first: build_hfs parameter dict of the first state, holding its fitted values.
+    Starts come from two places:
+      - auto_fit on the spectrum with the first state's lines subtracted, which works when
+        the second state has peaks of its own (even if some overlap);
+      - copies of the first state with A scaled by a few percent and the centroid moved by
+        about one line width, which works when nearly every line overlaps (same spin,
+        similar moments, small isomer shift), where subtraction leaves almost nothing.
+    Each start is refined by a joint fit of both states. Returns Solutions for the second
+    state ranked by the joint chi-square; Solution.other holds the first state's values.
+    """
+    x, y, yerr = (np.asarray(a, float) for a in (x, y, yerr))
+    first = dict(first)
+    background = float(np.percentile(y, 20))
+    m1 = hfs_fitting.build_hfs(first, 1)
+    hfs_fitting.apply_constraints(m1, 1, fix={p: True for p in PARAMS})
+    starts = []
+    try:
+        subtracted = auto_fit(x, y, yerr, I, J_l, J_u, fixed=fixed, A_ratio=A_ratio, intensities=intensities,
+                              other_state=m1.f(x), n_solutions=3, progress=progress)
+        starts += [(s.values, s.shape) for s in subtracted]
+    except RuntimeError:
+        pass  # nothing clear left after subtraction: rely on the overlap starts
+    fwhm = float(first["FWHMg"]) + float(first["FWHMl"])
+    v1 = dict(Al=first["A_l"], Au=first["A_u"], Bl=first["B_l"], Bu=first["B_u"], centroid=first["df"])
+    for fa in OVERLAP_A_FACTORS:
+        for sh in OVERLAP_SHIFTS_FWHM:
+            v = {p: float(v1[p]) * fa * float(first["I"]) / max(I, 0.5) if p in ("Al", "Au") else float(v1[p])
+                 for p in PARAMS}
+            v.update({p: float(val) for p, val in (fixed or {}).items()})
+            if A_ratio is not None and "Au" not in (fixed or {}):
+                v["Au"] = A_ratio * v["Al"]
+            v["centroid"] = float(v1["centroid"]) + sh * fwhm
+            starts.append((v, {}))
+    first_scale = float(first["scale"])
+    solutions = []
+    for i, (v, shape) in enumerate(starts):
+        if progress:
+            progress(f"Joint fit {i + 1}/{len(starts)}...")
+        m1 = hfs_fitting.build_hfs(first, 1)
+        hfs_fitting.apply_constraints(m1, 1, fix={p: (p in (first_fixed or {})) for p in PARAMS},
+                                      A_ratio=first_A_ratio)
+        p2 = _params_dict(I, J_l, J_u, v, first_scale / 3, fwhm, intensities, shape)
+        p2.update(FWHMg=first["FWHMg"], FWHMl=first["FWHMl"])
+        m2 = hfs_fitting.build_hfs(p2, 2)
+        hfs_fitting.apply_constraints(m2, 2, fix={p: (p in (fixed or {})) for p in PARAMS}, A_ratio=A_ratio)
+        _bound(m2, x)
+        try:
+            fitter, _, report = hfs_fitting.fit_spectrum(x, y, yerr, [m1, m2], background)
+        except Exception:
+            continue
+        q = m2.params
+        vals = {k: float(q[k].value) for k in (*PARAMS, "centroid")}
+        unc = {k: float(getattr(q[k], "unc", np.nan) or np.nan) for k in (*PARAMS, "centroid")}
+        other = {k: float(m1.params[k].value) for k in (*PARAMS, "centroid")}
+        solutions.append(Solution(float(fitter.result.redchi), float(fitter.result.chisqr), vals, unc,
+                                  hfs_fitting.uncertainties_estimated(report), intensities, dict(v),
+                                  {k: float(q[k].value) for k in ("Saturation",) if k in q}, other))
+    if not solutions:
+        raise RuntimeError("None of the joint fits converged")
+    solutions.sort(key=lambda s: s.chisqr)
+    unique = []
+    for s in solutions:
+        if all(abs(s.values["centroid"] - u.values["centroid"]) > 1.0
+               or abs(s.values["Al"] - u.values["Al"]) > 1.0 for u in unique):
+            unique.append(s)
+    return unique[:n_solutions]
