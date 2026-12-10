@@ -197,6 +197,25 @@ Fit Peaks, Auto start and Compare line shapes run in the background: the window 
 start or change a fit are greyed out until the job finishes. The centroid is kept inside the scanned range and the
 widths below half of it.
 
+### Statistics: chi-square or Poisson
+
+"Statistics" at the top of the tab picks how Fit Peaks weighs the data.
+
+- **Chi-square** (the default) uses the `yerr` column. With the usual errors this undervalues bins with few counts,
+  and the uncertainties are scaled by sqrt(chi²/ndf). Many empty bins push chi²/ndf well below 1, which then
+  shrinks the uncertainties.
+- **Poisson** fits the raw counts (`y`) in each bin with the Poisson likelihood, using `bunches` for the exposure.
+  It is right for any number of counts, including empty bins. The results box shows the Poisson deviance per
+  degree of freedom, which should be near 1 for a good fit (somewhat below 1 when most bins are nearly empty).
+  When it is above 1, counting statistics alone do not explain the scatter, and the uncertainties are scaled up by
+  its square root. They are never scaled down. Bins with no bunches are left out. `y` must be raw counts, not
+  already divided by bunches.
+
+In simulated In-115-like spectra (0.2 background counts per bin, 3 to 300 counts in the tallest bin), the Poisson
+uncertainties matched the real spread of the fitted values from about 10 counts up. The chi-square uncertainties
+were 2 to 3 times too small, and more at 3 counts, because of the shrinking above. The fitted values themselves
+agreed, with Poisson slightly more precise at low counts.
+
 ### Auto start
 
 Auto start finds starting values for the selected fit from I and the two J values alone, so A, B and the centroid
@@ -251,7 +270,7 @@ Each fit has three line-shape settings:
 difference above about 10 is clear. Below 2, the data cannot tell the models apart, so keep the simpler one.
 
 "Save fit parameters" appends the result to `<Element>_Results/<Mass>/Saved_Parameters.csv`. It records the values,
-uncertainties, the model used, chi²/ndf and AIC.
+uncertainties, the model used, chi²/ndf (the deviance/ndf for a Poisson fit), AIC and the statistics used.
 
 ### Troubleshooting
 
