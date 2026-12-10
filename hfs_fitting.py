@@ -205,6 +205,75 @@ def fit_statistics(fitter):
             "bic": float(r.bic), "nfree": int(r.nfree), "nvarys": int(r.nvarys)}
 
 
+def set_bounds(hfs, x):
+    """Physical limits that keep a fit from wandering off: the centroid stays within the
+    scanned range and each width below half of it."""
+    x = np.asarray(x, float)
+    lo, hi = float(np.min(x)), float(np.max(x))
+    span = hi - lo
+    p = hfs.params
+    p["centroid"].min, p["centroid"].max = lo, hi
+    p["centroid"].value = float(np.clip(p["centroid"].value, lo, hi))
+    for name in ("FWHMG", "FWHML"):
+        if name in p:
+            p[name].max = max(span / 2, 2 * float(p[name].value))
+
+
+# Friendly names for the diagnostics
+_LABELS = {"centroid": "centroid", "Al": "A_l", "Au": "A_u", "Bl": "B_l", "Bu": "B_u", "FWHMG": "Gaussian FWHM",
+           "FWHML": "Lorentzian FWHM", "scale": "scale", "Saturation": "saturation", "p0": "background"}
+
+
+def _label(full_name):
+    parts = full_name.split("___")
+    model, param = (parts[-2], parts[-1]) if len(parts) >= 2 else ("", full_name)
+    fit = f"fit {model[-1]} " if model.startswith("HFS_fit") else ""
+    return fit + _LABELS.get(param, param)
+
+
+def fit_diagnostics(fitter, report=None, max_correlation=0.98):
+    """Plain-language warnings about the last fit (an empty list when nothing looks wrong).
+
+    Checks that the minimiser converged, that uncertainties were estimated, that no
+    parameter ended on one of its limits (e.g. a scale of 0 means a state has vanished),
+    and that no two parameters are so correlated that the data cannot tell them apart.
+    """
+    r = fitter.result
+    notes = []
+    if not r.success:
+        notes.append(f"The fit did not converge: {r.message}")
+    no_errors = (report is not None and not uncertainties_estimated(report)) \
+        or "estimate error-bars" in str(getattr(r, "message", "")) or not getattr(r, "errorbars", True)
+    if no_errors:
+        notes.append("Uncertainties could not be estimated. Usually the starting values are too far off "
+                     "or a parameter has no effect on the spectrum; try Auto start or fix that parameter.")
+    for name, p in r.params.items():
+        if not p.vary:
+            continue
+        param = name.split("___")[-1]
+        for limit, word in ((p.min, "lower"), (p.max, "upper")):
+            if not (np.isfinite(limit) and abs(p.value - limit) <= 1e-6 * max(1.0, abs(limit))):
+                continue
+            if param == "Saturation" and word == "lower":
+                continue  # saturation 0 is just the Racah intensities: nothing wrong
+            hint = {("scale", "lower"): " (that state has no peaks left)",
+                    ("Saturation", "upper"): " (the lines are fully saturated)",
+                    ("centroid", "lower"): " (the edge of the scan)", ("centroid", "upper"): " (the edge of the scan)",
+                    }.get((param, word), "")
+            if param.startswith("Amp") and word == "lower":
+                hint = " (that line has no intensity)"
+            notes.append(f"{_label(name)} ended at its {word} limit ({limit:g}){hint}.")
+    seen = set()
+    for name, p in r.params.items():
+        for other, c in (p.correl or {}).items():
+            pair = tuple(sorted((name, other)))
+            if abs(c) >= max_correlation and pair not in seen:
+                seen.add(pair)
+                notes.append(f"{_label(pair[0])} and {_label(pair[1])} are {abs(c):.1%} correlated: "
+                             "the data cannot tell them apart well; consider fixing or linking one.")
+    return notes
+
+
 # Line-shape variants compared by compare_lineshapes: (label, overrides of the parameter dict).
 DEFAULT_VARIANTS = (
     ("Racah, Voigt", {"intensities": "racah", "peak": "voigt", "sidepeaks": 0}),

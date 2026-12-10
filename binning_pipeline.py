@@ -265,3 +265,26 @@ def export_binned(binned, provenance, path):
     with open(settings_path, "w", encoding="utf-8") as fh:
         json.dump(provenance, fh, indent=2, default=lambda o: o.item() if isinstance(o, np.generic) else str(o))
     return settings_path
+
+
+def event_histograms(data, D, freq_bins=75, tof_bins=100, tof_profile_bins=50):
+    """Histograms for the Binning tab's overview plot, from the event data after binning.
+
+    Returns a dict with the 2D (frequency, TOF) histogram of signal counts and the TOF
+    profile. Done here, in the worker thread, so the GUI only has to draw small arrays
+    however many events there are.
+    """
+    wn = D._wn_channel  # holds the Doppler-shifted wavenumber after binning
+    if "delta_t" in data.columns and wn in data.columns:
+        valid = (data["delta_t"] > 1) & data[wn].notna()
+        rel_freq = (data.loc[valid, wn].to_numpy(float) - D._transition_wavenumber) * CM_TO_MHZ
+        tof = data.loc[valid, "delta_t"].to_numpy(float)
+    else:
+        rel_freq = tof = np.array([])
+    if len(tof) == 0:
+        return {"h2d": np.zeros((0, 0)), "freq_edges": np.array([]), "tof_edges": np.array([]),
+                "tof_counts": np.array([]), "tof_profile_edges": np.array([])}
+    h2d, freq_edges, tof_edges = np.histogram2d(rel_freq, tof, bins=[freq_bins, tof_bins])
+    tof_counts, profile_edges = np.histogram(tof, bins=tof_profile_bins)
+    return {"h2d": h2d, "freq_edges": freq_edges, "tof_edges": tof_edges,
+            "tof_counts": tof_counts, "tof_profile_edges": profile_edges}

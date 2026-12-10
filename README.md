@@ -188,7 +188,14 @@ include. Both are fitted together on one shared constant background. After a fit
 
 - each fit is drawn separately;
 - the fitted values go back into the sliders;
-- "Expand Plot" shows the residuals.
+- "Expand Plot" shows the residuals;
+- the results box lists any problems found: no convergence, no uncertainties, a parameter stuck at a limit (a
+  scale of 0 means that state has vanished), or two parameters so correlated that the data cannot separate them.
+  They are also shown in a pop-up.
+
+Fit Peaks, Auto start and Compare line shapes run in the background: the window stays usable, and the buttons that
+start or change a fit are greyed out until the job finishes. The centroid is kept inside the scanned range and the
+widths below half of it.
 
 ### Auto start
 
