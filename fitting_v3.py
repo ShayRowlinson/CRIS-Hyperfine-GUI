@@ -34,6 +34,9 @@ import paths
 DEFAULT_J_L = 1.5
 INTENSITY_CHOICES = ("Racah", "Saturation", "Free")
 PEAK_CHOICES = {"Voigt": "voigt", "Skewed Voigt": "skewvoigt"}
+# Fit statistic for Fit Peaks. Poisson maximises the likelihood of the raw counts in each bin,
+# which is right for any number of counts; chi-square uses the yerr column of the scan.
+STATISTICS_CHOICES = {"Chi-square": "chi2", "Poisson": "poisson"}
 DEFAULT_J_U = 1.5
 
 class Fitting(ttk.Frame):
@@ -115,6 +118,7 @@ class Fitting(ttk.Frame):
         self.Ju_var = DoubleVar(value=DEFAULT_J_U)
         self.fit1_active = BooleanVar(value=False)
         self.fit2_active = BooleanVar(value=False)
+        self.statistics_var = StringVar(value="Chi-square")
 
         self._build_gui()
         self._add_param_traces()
@@ -137,6 +141,9 @@ class Fitting(ttk.Frame):
         # Show Estimate
         ttk.Button(control_frame, text="Show Estimate (Fit 1)", command=lambda: self._on_show_estimate(1)).grid(row=0, column=4, padx=(6,0))
         ttk.Button(control_frame, text="Show Estimate (Fit 2)", command=lambda: self._on_show_estimate(2)).grid(row=0, column=5, padx=(6,0))
+        ttk.Label(control_frame, text="Statistics:").grid(row=0, column=6, padx=(16, 4))
+        ttk.Combobox(control_frame, textvariable=self.statistics_var, values=tuple(STATISTICS_CHOICES),
+                     state="readonly", width=11).grid(row=0, column=7)
 
         # --- Parameter inputs ---
         param_frame = ttk.LabelFrame(self, text="Spin and isotope parameters", padding=(10, 6))
@@ -385,6 +392,11 @@ class Fitting(ttk.Frame):
             return
         
         x, y, yerr = self._spectrum()
+        likelihood = STATISTICS_CHOICES.get(self.statistics_var.get(), "chi2")
+        counts = self.data['y'].to_numpy(dtype=float)
+        bunches = self.data['bunches'].to_numpy(dtype=float)
+        # bins without bunches hold no measurement (and no rate)
+        used = bunches > 0
 
         active_models = {}
         for fit_num in fits_to_run:
@@ -401,14 +413,15 @@ class Fitting(ttk.Frame):
         self._show_auto_text(f"Fitting fit {names}...\n")
 
         def job(progress):
-            return hfs_fitting.fit_spectrum(x, y, yerr, list(active_models.values()), repr_bkg)
+            return hfs_fitting.fit_spectrum(x[used], y[used], yerr[used], list(active_models.values()), repr_bkg,
+                                            likelihood=likelihood, counts=counts[used], bunches=bunches[used])
 
         self._run_in_background(job, lambda result: self._fit_done(fits_to_run, active_models, x, *result),
                                 "Fitting error")
 
     def _fit_done(self, fits_to_run, active_models, x, f, datasource, report):
         """Show a finished fit (runs on the GUI thread)."""
-        fit_x = np.linspace(x.min(), x.max(), 500)
+        fit_x = np.linspace(np.min(x), np.max(x), 500)
         background = hfs_fitting.fitted_background(datasource)
         # residuals use the full model (all fits + background) at the data points
         self.model_at_data = datasource.evaluate(x)
@@ -575,11 +588,12 @@ class Fitting(ttk.Frame):
             "sidepeaks": self._sidepeak_count(fit),
             "redchi": (self.fits[fit].get("fit_stats") or {}).get("redchi", ""),
             "aic": (self.fits[fit].get("fit_stats") or {}).get("aic", ""),
+            "statistics": (self.fits[fit].get("fit_stats") or {}).get("likelihood", ""),
         }
         columns = [
             "scan", "I", "A_l", "A_l_err", "A_u", "A_u_err",
             "B_l", "B_l_err", "B_u", "B_u_err", "centroid", "centroid_err",
-            "intensities", "peak", "sidepeaks", "redchi", "aic"
+            "intensities", "peak", "sidepeaks", "redchi", "aic", "statistics"
         ]
         new_row = [param_dict[c] for c in columns]
         file_exists = os.path.exists(save_path)
@@ -696,8 +710,15 @@ class Fitting(ttk.Frame):
             self.fit_results_box.insert(tk.END, "---- Fit Results (fit {}) ----\n".format(fit))
             stats = self.fits[fit].get("fit_stats")
             if stats:
+                poisson = stats.get("likelihood") == "poisson"
+                name = "deviance/ndf" if poisson else "chi2/ndf"
                 self.fit_results_box.insert(
-                    tk.END, f"chi2/ndf {stats['redchi']:.2f}   AIC {stats['aic']:.1f}   BIC {stats['bic']:.1f}\n")
+                    tk.END, f"{name} {stats['redchi']:.2f}   AIC {stats['aic']:.1f}   BIC {stats['bic']:.1f}\n")
+                if poisson:
+                    scale = stats.get("error_scale", 1.0)
+                    note = (f"Poisson fit; errors scaled by {scale:.2f} for the extra scatter"
+                            if scale > 1.0 else "Poisson fit; counting-statistics errors")
+                    self.fit_results_box.insert(tk.END, note + "\n")
             for k, p in hfs.params.items():
                 if k.startswith("Amp") and not p.vary:
                     continue  # amplitudes fixed by Racah or saturation add nothing to read

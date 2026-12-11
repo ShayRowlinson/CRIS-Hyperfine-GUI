@@ -169,21 +169,92 @@ def evaluate(x_data, models, background, x_eval):
     return source.evaluate(x_eval)
 
 
-def fit_spectrum(x, y, yerr, models, background, quiet=True):
+LIKELIHOODS = ("chi2", "poisson")
+
+
+class PoissonFitter(satlas2.Fitter):
+    """A SATLAS2 fitter that maximises the Poisson likelihood of the raw counts.
+
+    The spectrum is still given to SATLAS2 as counts per bunch, so the models and their
+    parameters keep their usual meaning. Each residual is the signed Poisson deviance
+    residual of one bin,
+
+        r = sign(mu - n) * sqrt(2 * (mu - n + n * ln(n / mu))),  with mu = model * bunches,
+
+    so the sum of squares that least squares minimises is -2 ln L plus a constant (the
+    Cash statistic). Its minimum is the maximum-likelihood fit, and the curvature gives
+    the uncertainties (see _inflate_poisson_errors for when they are scaled). Bins with
+    few or no counts are weighted correctly, which a chi-square with sqrt(n) errors is not.
+    """
+
+    def __init__(self, counts, bunches):
+        super().__init__()
+        self.counts = np.asarray(counts, dtype=float)
+        self.bunches = np.asarray(bunches, dtype=float)
+
+    def resid(self):
+        n = self.counts
+        mu = np.clip(self.f() * self.bunches, 1e-12, None)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_term = np.where(n > 0, n * np.log(n / mu), 0.0)
+        deviance = np.clip(2.0 * (mu - n + log_term), 0.0, None)
+        return np.sign(mu - n) * np.sqrt(deviance)
+
+
+def _inflate_poisson_errors(fitter):
+    """Scale Poisson uncertainties up by sqrt(deviance / ndf) when that is above 1.
+
+    Counting statistics alone then do not explain the scatter (the line shape is not quite
+    right, or the scans that were combined do not agree), and the bare likelihood errors
+    would be too small. They are never scaled down: a deviance below the degrees of freedom
+    is normal for bins with few counts.
+    """
+    r = fitter.result
+    if not r.nfree or not np.isfinite(r.redchi) or r.redchi <= 1.0:
+        return
+    factor = float(np.sqrt(r.redchi))
+    for p in r.params.values():
+        if p.stderr is not None:
+            p.stderr *= factor
+    if getattr(r, "covar", None) is not None:
+        r.covar = r.covar * factor**2
+    fitter.error_scale = factor
+    fitter.updateInfo()
+
+
+def fit_spectrum(x, y, yerr, models, background, quiet=True, likelihood="chi2", counts=None, bunches=None):
     """Fit one or more HFS models plus a constant background to a spectrum.
+
+    ``likelihood`` is 'chi2' (least squares with the yerr given) or 'poisson' (maximum
+    likelihood for counts, see PoissonFitter), which needs the raw ``counts`` and the
+    number of ``bunches`` in each bin; ``y`` must then be counts / bunches.
 
     Returns (fitter, source, report). ``report`` is SATLAS2's text report.
     The models are updated in place with the fitted values and uncertainties.
     """
+    if likelihood not in LIKELIHOODS:
+        raise ValueError(f"Unknown likelihood {likelihood!r}; use one of {LIKELIHOODS}")
     source = satlas2.Source(x, y, yerr, name=SOURCE_NAME)
     for m in models:
         source.addModel(m)
     source.addModel(satlas2.Polynomial([background], name=BACKGROUND_NAME))
-    fitter = satlas2.Fitter()
+    if likelihood == "poisson":
+        if counts is None or bunches is None:
+            raise ValueError("A Poisson fit needs the raw counts and the bunches of each bin.")
+        if np.any(np.asarray(bunches) <= 0):
+            raise ValueError("A Poisson fit needs at least one bunch in every bin.")
+        fitter = PoissonFitter(counts, bunches)
+    else:
+        fitter = satlas2.Fitter()
     fitter.addSource(source)
     out = io.StringIO()
     with contextlib.redirect_stdout(out) if quiet else contextlib.nullcontext():
-        fitter.fit()
+        # Poisson uncertainties are absolute: never scale them by the reduced statistic
+        fitter.fit(scale_covar=likelihood == "chi2")
+    fitter.likelihood = likelihood
+    fitter.error_scale = 1.0
+    if likelihood == "poisson":
+        _inflate_poisson_errors(fitter)
     report = fitter.reportFit()
     return fitter, source, report
 
@@ -199,10 +270,22 @@ def uncertainties_estimated(report):
 
 
 def fit_statistics(fitter):
-    """chi-square, reduced chi-square, AIC, BIC and degrees of freedom of the last fit."""
+    """Fit statistic, reduced statistic, AIC, BIC and degrees of freedom of the last fit.
+
+    For a chi-square fit the statistic is chi-square. For a Poisson fit it is the Poisson
+    deviance (the Cash statistic), which also comes out near the degrees of freedom for a
+    good fit, and AIC and BIC are the likelihood ones: deviance + 2k and deviance + k ln n.
+    """
     r = fitter.result
-    return {"chisqr": float(r.chisqr), "redchi": float(r.redchi), "aic": float(r.aic),
-            "bic": float(r.bic), "nfree": int(r.nfree), "nvarys": int(r.nvarys)}
+    stats = {"chisqr": float(r.chisqr), "redchi": float(r.redchi), "aic": float(r.aic),
+             "bic": float(r.bic), "nfree": int(r.nfree), "nvarys": int(r.nvarys),
+             "likelihood": getattr(fitter, "likelihood", "chi2"),
+             "error_scale": float(getattr(fitter, "error_scale", 1.0))}
+    if stats["likelihood"] == "poisson":
+        k, n = int(r.nvarys), int(r.ndata)
+        stats["aic"] = stats["chisqr"] + 2 * k
+        stats["bic"] = stats["chisqr"] + k * float(np.log(n))
+    return stats
 
 
 def set_bounds(hfs, x):
