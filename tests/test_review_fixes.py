@@ -198,3 +198,12 @@ def test_auto_start_no_grid_fallback_when_excluding_lines(monkeypatch):
     x = np.linspace(-3000, 3000, 300)
     with pytest.raises(RuntimeError, match="No peaks left"):
         auto_start.auto_fit(x, np.ones_like(x), np.ones_like(x), 4.5, 1.5, 0.5, exclude=[0.0])
+
+
+def test_parse_spins():
+    from fitting_v3 import parse_spins
+    assert parse_spins("0.5-2.5", 115) == [0.5, 1.5, 2.5]
+    assert parse_spins("0-2", 112) == [0.0, 1.0, 2.0]
+    assert parse_spins("1, 2.5; 4") == [1.0, 2.5, 4.0]
+    with pytest.raises(ValueError):
+        parse_spins("1.3")

@@ -138,3 +138,60 @@ def test_fit_peaks_poisson(app):
     assert f.A_l_vars[1].get() == pytest.approx(242.0, abs=5)
     assert len(f.model_at_data) == len(x)          # residuals still cover every bin
     assert "deviance/ndf" in f.fit_results_box.get("1.0", "end")
+
+
+def _wait(app, f):
+    import time
+    for _ in range(1500):
+        app.update()
+        if not f._busy:
+            return
+        time.sleep(0.02)
+    raise AssertionError("background job did not finish")
+
+
+def test_several_scans_and_find_spin(app, tmp_path, monkeypatch):
+    import numpy as np
+    import pandas as pd
+
+    import hfs_fitting
+    import multi_fit
+    f = app.fitting_tab
+    x = np.arange(-3000.0, 3000.0, 20.0)
+    p = dict(I=4.5, J_l=1.5, J_u=0.5, A_l=242.0, A_u=131.0, B_l=450.0, B_u=0.0, df=100.0, scale=0.02,
+             FWHMg=60.0, FWHMl=15.0, intensities="racah")
+    rng = np.random.default_rng(5)
+    scans = []
+    for i, shift in enumerate((0.0, 25.0)):
+        rate = hfs_fitting.build_hfs(dict(p, df=100.0 + shift), 1).f(x) + 2e-4
+        counts = rng.poisson(rate * 1000).astype(float)
+        scans.append(multi_fit.Scan(f"scan{i}", x, counts, np.sqrt(np.maximum(counts, 1)), np.full_like(x, 1000.0)))
+    monkeypatch.setattr("paths.data_dir", lambda: str(tmp_path))
+    f.element_var.set("In")
+    f.massnumber_var.set("115")
+    f.statistics_var.set("Chi-square")
+    f.I_vars[1].set(4.5)
+    f.Jl_var.set(1.5)
+    f.Ju_var.set(0.5)
+    f.intensity_mode[1].set("Racah")
+    f.Au_Al_fix[1].set(False)
+    for name, var in (("A_l", 238.0), ("A_u", 129.0), ("B_l", 440.0), ("B_u", 0.0)):
+        getattr(f, f"{name}_vars")[1].set(var)
+    f.df_vars[1].set(105.0)
+    f.scale_vars[1].set(0.02)
+    f._run_several(1, scans, "together", False, True)
+    _wait(app, f)
+    text = f.fit_results_box.get("1.0", "end")
+    assert "Simultaneous fit" in text and "Table saved" in text
+    assert f.A_l_vars[1].get() == pytest.approx(242.0, abs=3)
+    saved = pd.read_csv(tmp_path / "In_Results" / "115" / "Several_Scans.csv")
+    assert list(saved["scan"]) == ["scan0", "scan1"]
+
+    f.data = pd.DataFrame({"x": x, "xerr": 0.0, "y": scans[0].counts, "yerr": scans[0].yerr_counts,
+                           "bunches": scans[0].bunches})
+    monkeypatch.setattr("fitting_v3.simpledialog.askstring", lambda *a, **k: "0.5, 4.5")
+    f.I_vars[1].set(0.5)
+    f._find_spin()
+    _wait(app, f)
+    assert f.I_vars[1].get() == 4.5
+    assert "Spin ranking" in f.fit_results_box.get("1.0", "end")

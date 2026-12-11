@@ -17,7 +17,7 @@ Author: Shay Rowlinson
 """
 
 import os
-from tkinter import ttk, filedialog, messagebox, DoubleVar, BooleanVar, StringVar
+from tkinter import ttk, filedialog, messagebox, simpledialog, DoubleVar, BooleanVar, StringVar
 import tkinter as tk
 import numpy as np
 import pandas as pd
@@ -29,6 +29,7 @@ from matplotlib.figure import Figure
 import threading
 import queue
 import auto_start
+import multi_fit
 import paths
 
 DEFAULT_J_L = 1.5
@@ -38,6 +39,19 @@ PEAK_CHOICES = {"Voigt": "voigt", "Skewed Voigt": "skewvoigt"}
 # which is right for any number of counts; chi-square uses the yerr column of the scan.
 STATISTICS_CHOICES = {"Chi-square": "chi2", "Poisson": "poisson"}
 DEFAULT_J_U = 1.5
+
+def parse_spins(text, mass=None):
+    """Spins from '0.5-9.5' (a range, in steps of 1/2 matching the mass number's parity) or '1, 2, 5'."""
+    text = text.strip()
+    if "-" in text.lstrip("-") and "," not in text:
+        low, high = (float(t) for t in text.split("-", 1))
+        spins = multi_fit.candidate_spins(mass, low, high)
+    else:
+        spins = [float(t) for t in text.replace(";", ",").split(",") if t.strip()]
+    if not spins or any(s < 0 or (2 * s) % 1 for s in spins):
+        raise ValueError("Spins must be zero or positive multiples of 1/2.")
+    return spins
+
 
 class Fitting(ttk.Frame):
     """
@@ -191,7 +205,8 @@ class Fitting(ttk.Frame):
                 ("Import scan(s)", self._import_scan, 5), ("Fit Peaks", self._fit_peaks, 5),
                 ("Import parameters", self._import_parameters, 10), ("Save fit parameters", self._save_fit_parameters, 5),
                 ("Expand Plot", self._expand_plot, 5), ("Auto start", self._auto_start, 5),
-                ("Compare line shapes", self._compare_lineshapes, 5), ("Clear Fit", self._clear_selected_fit, 5))):
+                ("Compare line shapes", self._compare_lineshapes, 5), ("Several scans...", self._several_scans, 5),
+                ("Find spin", self._find_spin, 5), ("Clear Fit", self._clear_selected_fit, 5))):
             button = ttk.Button(button_frame, text=text, command=command)
             button.grid(row=0, column=col, padx=padx)
             if text != "Expand Plot":
@@ -549,7 +564,7 @@ class Fitting(ttk.Frame):
         if not element or not mass:
             messagebox.showerror("Error", "Element and mass number required in parameter fields.")
             return
-        scan_number = tk.simpledialog.askstring("Scan Number", "Enter scan number for this fit (e.g. 1234):")
+        scan_number = simpledialog.askstring("Scan Number", "Enter scan number for this fit (e.g. 1234):")
         if not scan_number:
             messagebox.showerror("Cancelled", "Scan number is required to save parameters.")
             return
@@ -838,6 +853,175 @@ class Fitting(ttk.Frame):
 
         self._run_in_background(job, lambda solutions: self._apply_auto_solutions(fit, solutions),
                                 "Auto start failed")
+
+    # ---------------------------------------------------------------- several scans, spin
+
+    def _fit_model_inputs(self, fit):
+        """Starting values, fixes and ratio locks of a fit, plus the chosen statistics."""
+        params = self._collect_fit_params(fit)
+        fix, A_ratio, B_ratio = self._fit_inputs(fit)
+        likelihood = STATISTICS_CHOICES.get(self.statistics_var.get(), "chi2")
+        return params, fix, A_ratio, B_ratio, likelihood
+
+    def _several_scans(self):
+        """Fit the selected fit's model to several scans, one by one or together."""
+        fit = self.selected_fit
+        if self.I_vars[fit].get() < 0 or self.Jl_var.get() <= 0 or self.Ju_var.get() <= 0:
+            messagebox.showerror("Spins needed", "Set I and both J values first.")
+            return
+        paths_ = filedialog.askopenfilenames(title="Select binned scan CSVs", filetypes=[("CSV", "*.csv")])
+        if not paths_:
+            return
+        try:
+            scans = [multi_fit.read_scan(p) for p in paths_]
+        except ValueError as e:
+            messagebox.showerror("CSV Error", str(e))
+            return
+
+        dialog = tk.Toplevel(self)
+        dialog.title("Fit several scans")
+        dialog.transient(self.winfo_toplevel())
+        mode = StringVar(value="together" if len(scans) > 1 else "each")
+        share_centroid, share_widths = BooleanVar(value=False), BooleanVar(value=True)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=f"{len(scans)} scan(s), starting from fit {fit}'s values "
+                              f"({self.statistics_var.get()} statistics).").pack(anchor="w")
+        ttk.Radiobutton(frame, text="Together: one fit with shared A and B, own scale and background",
+                        variable=mode, value="together",
+                        state="normal" if len(scans) > 1 else "disabled").pack(anchor="w", pady=(8, 0))
+        ttk.Checkbutton(frame, text="Share the centroid too", variable=share_centroid).pack(anchor="w", padx=20)
+        ttk.Checkbutton(frame, text="Share the line widths", variable=share_widths).pack(anchor="w", padx=20)
+        ttk.Radiobutton(frame, text="Each on its own, with a table and weighted means",
+                        variable=mode, value="each").pack(anchor="w", pady=(6, 0))
+
+        def run():
+            dialog.destroy()
+            self._run_several(fit, scans, mode.get(), share_centroid.get(), share_widths.get())
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="e", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(buttons, text="Fit", command=run).pack(side="right", padx=6)
+
+    def _run_several(self, fit, scans, mode, share_centroid, share_widths):
+        params, fix, A_ratio, B_ratio, likelihood = self._fit_model_inputs(fit)
+        self._show_auto_text(f"Fitting {len(scans)} scans ({'together' if mode == 'together' else 'one by one'})...\n")
+
+        def job(progress):
+            if mode == "together":
+                return multi_fit.fit_together(scans, params, fix=fix, A_ratio=A_ratio, B_ratio=B_ratio,
+                                              likelihood=likelihood, share_centroid=share_centroid,
+                                              share_widths=share_widths)[1]
+            return multi_fit.fit_each(scans, params, fix=fix, A_ratio=A_ratio, B_ratio=B_ratio,
+                                      likelihood=likelihood, progress=progress)
+
+        self._run_in_background(job, lambda table: self._several_done(fit, mode, table), "Fitting several scans")
+
+    def _several_done(self, fit, mode, table):
+        lines = [f"---- {'Simultaneous fit' if mode == 'together' else 'Scan by scan'} ----",
+                 "scan          centroid        A_l            B_l        stat/ndf"]
+
+        def pm(row, name):
+            err = row.get(f"{name}_err")
+            err = "" if err is None or pd.isna(err) else f"({err:.1f})"
+            return f"{row.get(name, float('nan')):8.1f}{err:<7s}"
+
+        for _, row in table.iterrows():
+            lines.append(f"{str(row['scan'])[:12]:12s} {pm(row, 'centroid')} {pm(row, 'Al')} {pm(row, 'Bl')} "
+                         f"{row.get('redchi', float('nan')):6.2f}")
+            note = row.get("note")
+            if isinstance(note, str) and note:
+                lines.append(f"   ! {note}")
+        if mode == "together":
+            first = table.iloc[0]
+            lines.append(f"Shared: {first['shared']}. Shared values loaded into fit {fit}.")
+            for name, var in (("Al", self.A_l_vars), ("Au", self.A_u_vars), ("Bl", self.B_l_vars),
+                              ("Bu", self.B_u_vars)):
+                var[fit].set(round(float(first[name]), 4))
+        else:
+            for name in ("Al", "Bl", "centroid"):
+                if name in table:
+                    mean, err, n = multi_fit.weighted_mean(table[name], table[f"{name}_err"])
+                    if n:
+                        lines.append(f"Weighted mean {name}: {mean:.2f} +/- {err:.2f} ({n} scans)")
+        saved = self._save_table(table, "Several_Scans.csv")
+        if saved:
+            lines.append(f"Table saved to {saved}")
+        self._show_auto_text("\n".join(lines) + "\n")
+
+    def _save_table(self, table, filename):
+        """Append a results table to the element/mass results folder, if both are set."""
+        element, mass = self.element_var.get().strip(), self.massnumber_var.get().strip()
+        if not element or not mass:
+            return None
+        folder = paths.results_dir(element, mass)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, filename)
+        table = table.assign(saved=pd.Timestamp.now().isoformat(timespec="seconds"))
+        if os.path.exists(path):
+            table = pd.concat([pd.read_csv(path), table], ignore_index=True)
+        table.to_csv(path, index=False)
+        return path
+
+    def _find_spin(self):
+        """Run Auto start for each candidate spin and rank them by AIC."""
+        if self.data is None:
+            messagebox.showerror("No scan loaded", "Please import a scan CSV first.")
+            return
+        J_l, J_u = self.Jl_var.get(), self.Ju_var.get()
+        if J_l <= 0 or J_u <= 0:
+            messagebox.showerror("Spins needed", "Set both J values first.")
+            return
+        mass = self.massnumber_var.get().strip()
+        default = "0.5-9.5" if not mass.isdigit() or int(mass) % 2 else "0-10"
+        text = simpledialog.askstring("Find spin", "Spins to try (range like 0.5-9.5, or a list like 1, 2, 5):",
+                                         initialvalue=default, parent=self)
+        if not text:
+            return
+        try:
+            spins = parse_spins(text, int(mass) if mass.isdigit() else None)
+        except ValueError as e:
+            messagebox.showerror("Find spin", str(e))
+            return
+        fit = self.selected_fit
+        _, _, A_ratio, _, likelihood = self._fit_model_inputs(fit)
+        intensities = "saturation" if self.intensity_mode[fit].get() == "Saturation" else "racah"
+        x, y, yerr = self._spectrum()
+        counts = self.data['y'].to_numpy(dtype=float)
+        bunches = self.data['bunches'].to_numpy(dtype=float)
+        used = bunches > 0
+        poisson = likelihood == "poisson"
+        self._show_auto_text(f"Trying {len(spins)} spins: {', '.join(f'{s:g}' for s in spins)}\n")
+
+        def job(progress):
+            return multi_fit.spin_scan(x[used], y[used], yerr[used], J_l, J_u, spins, A_ratio=A_ratio,
+                                       intensities=intensities, counts=counts[used] if poisson else None,
+                                       bunches=bunches[used] if poisson else None, progress=progress)
+
+        self._run_in_background(job, lambda results: self._spin_done(fit, results), "Find spin")
+
+    def _spin_done(self, fit, results):
+        lines = ["---- Spin ranking (lower AIC is better) ----", "   I    dAIC       A_l       B_l  centroid"]
+        for r in results:
+            if r.note:
+                lines.append(f"{r.I:4g}    {r.note}")
+                continue
+            v = r.values
+            lines.append(f"{r.I:4g} {r.delta_aic:7.1f} {v['Al']:9.1f} {v['Bl']:9.1f} {v['centroid']:9.1f}")
+        close = [r for r in results[1:] if r.delta_aic < 2]
+        if close:
+            lines.append("Spins within 2 of the best cannot be told apart by this scan: "
+                         + ", ".join(f"{r.I:g}" for r in close) + ".")
+        best = results[0]
+        self.I_vars[fit].set(best.I)
+        for name, var in (("Al", self.A_l_vars), ("Au", self.A_u_vars), ("Bl", self.B_l_vars),
+                          ("Bu", self.B_u_vars), ("centroid", self.df_vars)):
+            var[fit].set(round(best.values[name], 3))
+        lines.append(f"I = {best.I:g} and its values loaded into fit {fit}. Press 'Fit Peaks' to refine.")
+        self._show_auto_text("\n".join(lines) + "\n")
+        if self.fits[fit]["estimate_visible"]:
+            self._update_estimate(fit)
 
     # ---------------------------------------------------------------- background jobs
 

@@ -370,6 +370,9 @@ class Solution:
     start: dict = field(default_factory=dict)
     shape: dict = field(default_factory=dict)  # fitted line-shape parameters, e.g. {"Saturation": 2.1}
     other: dict = field(default_factory=dict)  # second_state(): the first state's values in the joint fit
+    scale: float = 0.0       # fitted scale, line width (Gaussian + Lorentzian FWHM) and background
+    fwhm: float = 0.0
+    background: float = 0.0
 
 
 def _params_dict(I, J_l, J_u, values, scale, fwhm, intensities, shape=None):
@@ -410,7 +413,8 @@ def staged_fit(x, y, yerr, I, J_l, J_u, values, fixed=None, intensities="racah",
         shape = {k: float(p[k].value) for k in ("Saturation",) if k in p}
     unc = {k: float(getattr(p[k], "unc", np.nan) or np.nan) for k in (*PARAMS, "centroid")}
     return Solution(float(fitter.result.redchi), float(fitter.result.chisqr), vals, unc,
-                    hfs_fitting.uncertainties_estimated(report), intensities, dict(values), shape)
+                    hfs_fitting.uncertainties_estimated(report), intensities, dict(values), shape,
+                    scale=scale, fwhm=fwhm, background=background)
 
 
 def auto_fit(x, y, yerr, I, J_l, J_u, fixed=None, n_solutions=5, progress=None, A_ratio=None, exclude=None,
