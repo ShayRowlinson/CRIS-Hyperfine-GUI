@@ -40,19 +40,6 @@ PEAK_CHOICES = {"Voigt": "voigt", "Skewed Voigt": "skewvoigt"}
 STATISTICS_CHOICES = {"Chi-square": "chi2", "Poisson": "poisson"}
 DEFAULT_J_U = 1.5
 
-def parse_spins(text, mass=None):
-    """Spins from '0.5-9.5' (a range, in steps of 1/2 matching the mass number's parity) or '1, 2, 5'."""
-    text = text.strip()
-    if "-" in text.lstrip("-") and "," not in text:
-        low, high = (float(t) for t in text.split("-", 1))
-        spins = multi_fit.candidate_spins(mass, low, high)
-    else:
-        spins = [float(t) for t in text.replace(";", ",").split(",") if t.strip()]
-    if not spins or any(s < 0 or (2 * s) % 1 for s in spins):
-        raise ValueError("Spins must be zero or positive multiples of 1/2.")
-    return spins
-
-
 class Fitting(ttk.Frame):
     """
     Fitting tab for hyperfine structure scan fitting in CRIS data, with isomeric (two-fit) support.
@@ -980,7 +967,7 @@ class Fitting(ttk.Frame):
         if not text:
             return
         try:
-            spins = parse_spins(text, int(mass) if mass.isdigit() else None)
+            spins = multi_fit.parse_spins(text, int(mass) if mass.isdigit() else None)
         except ValueError as e:
             messagebox.showerror("Find spin", str(e))
             return

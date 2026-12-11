@@ -213,6 +213,19 @@ def candidate_spins(mass=None, low=0.0, high=10.0):
     return [float(s) for s in spins]
 
 
+def parse_spins(text, mass=None):
+    """Spins from '0.5-9.5' (a range, in steps of 1/2 matching the mass number's parity) or '1, 2, 5'."""
+    text = text.strip()
+    if "-" in text.lstrip("-") and "," not in text:
+        low, high = (float(t) for t in text.split("-", 1))
+        spins = candidate_spins(mass, low, high)
+    else:
+        spins = [float(t) for t in text.replace(";", ",").split(",") if t.strip()]
+    if not spins or any(s < 0 or (2 * s) % 1 for s in spins):
+        raise ValueError("Spins must be zero or positive multiples of 1/2.")
+    return spins
+
+
 @dataclass
 class SpinResult:
     I: float
