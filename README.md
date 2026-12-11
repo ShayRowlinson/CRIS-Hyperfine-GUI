@@ -254,6 +254,31 @@ Start with the strongest state: a weak state is found from fewer counts, so its 
 Check them against the spectrum, and lock A_u/A_l where it is known. Importing a new scan or pressing Clear Fit
 removes a fit's result, so a fit of another scan is never subtracted.
 
+### Several scans
+
+"Several scans..." fits the selected fit's model, with its current values, fixes and ratio locks, to the scans you
+pick. It uses the Statistics setting.
+
+- **Together**: one simultaneous fit. A and B are shared by all scans (and optionally the centroid and the line
+  widths), while each scan keeps its own scale and background, since laser power and beam vary from scan to scan.
+  The shared values go back into the sliders. This gives the best A and B from scans that are each too weak alone.
+- **Each on its own**: one fit per scan, from the same starting values, listed with any warnings. A scan that fails
+  does not stop the others. The weighted means of A_l, B_l and the centroid are shown, with their errors scaled
+  up by sqrt(chi²/ndf) when the scans disagree.
+
+Files that are not frequency scans (fewer than 20 distinct frequencies, such as voltage scans) are skipped. When
+the element and mass are set, the table is appended to `<Element>_Results/<Mass>/Several_Scans.csv`.
+
+### Find spin
+
+"Find spin" runs Auto start on the loaded scan for each spin you list ("0.5-9.5" tries every half-integer, matching
+the mass number's parity, or give a list such as "1, 2, 5"). The best fit for each spin is ranked by AIC. With
+Poisson statistics each one is refitted with the Poisson likelihood first, which separates spins better at low
+counts. The best spin and its values are loaded into the fit.
+
+A ΔAIC below 2 means the scan cannot tell those spins apart. Above 10 is clear. For J = 3/2 → 1/2, every spin from
+3/2 up gives six lines, so only the line intensities and spacings separate them, and that needs good statistics.
+
 ### Intensities and line shape
 
 Each fit has three line-shape settings:

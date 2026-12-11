@@ -198,3 +198,4 @@ def test_auto_start_no_grid_fallback_when_excluding_lines(monkeypatch):
     x = np.linspace(-3000, 3000, 300)
     with pytest.raises(RuntimeError, match="No peaks left"):
         auto_start.auto_fit(x, np.ones_like(x), np.ones_like(x), 4.5, 1.5, 0.5, exclude=[0.0])
+
