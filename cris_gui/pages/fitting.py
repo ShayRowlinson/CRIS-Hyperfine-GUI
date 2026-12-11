@@ -676,7 +676,7 @@ class FittingPage(QWidget):
             if not ok or not text:
                 return
         try:
-            spins = parse_spins(text, int(s.mass) if s.mass.isdigit() else None)
+            spins = multi_fit.parse_spins(text, int(s.mass) if s.mass.isdigit() else None)
         except ValueError as e:
             self._error("Find spin", str(e))
             return
@@ -771,19 +771,6 @@ class FittingPage(QWidget):
         self.session.clear_results(self.current)
         self._show_fit(self.current)
         self.redraw()
-
-
-def parse_spins(text, mass=None):
-    """Spins from '0.5-9.5' (steps of 1/2 matching the mass number's parity) or '1, 2, 5'."""
-    text = text.strip()
-    if "-" in text.lstrip("-") and "," not in text:
-        low, high = (float(t) for t in text.split("-", 1))
-        spins = multi_fit.candidate_spins(mass, low, high)
-    else:
-        spins = [float(t) for t in text.replace(";", ",").split(",") if t.strip()]
-    if not spins or any(s < 0 or (2 * s) % 1 for s in spins):
-        raise ValueError("Spins must be zero or positive multiples of 1/2.")
-    return spins
 
 
 class SeveralScansDialog(QDialog):

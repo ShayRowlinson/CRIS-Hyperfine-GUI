@@ -127,10 +127,3 @@ def test_binned_scan_goes_to_fitting(window):
     assert window.pages["fitting"].session.scan.name == "scan_9999"
     assert window.pages["fitting"].mass.text() == "113"
 
-
-def test_parse_spins():
-    from cris_gui.pages.fitting import parse_spins
-    assert parse_spins("0.5-2.5", 115) == [0.5, 1.5, 2.5]
-    assert parse_spins("1, 2") == [1.0, 2.0]
-    with pytest.raises(ValueError):
-        parse_spins("0.3")
