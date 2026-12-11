@@ -91,3 +91,11 @@ def test_spin_scan_finds_a_clear_spin():
     assert results[0].I == 4.5
     assert results[0].delta_aic == 0
     assert {r.I: r.delta_aic for r in results}[0.5] > 10
+
+
+def test_parse_spins():
+    assert multi_fit.parse_spins("0.5-2.5", 115) == [0.5, 1.5, 2.5]
+    assert multi_fit.parse_spins("0-2", 112) == [0.0, 1.0, 2.0]
+    assert multi_fit.parse_spins("1, 2.5; 4") == [1.0, 2.5, 4.0]
+    with pytest.raises(ValueError):
+        multi_fit.parse_spins("1.3")
