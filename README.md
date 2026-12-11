@@ -9,7 +9,9 @@ A graphical program for analysing collinear resonance ionisation spectroscopy (C
 
 It runs on Windows 11 and macOS (and Linux) with Python 3.10 to 3.13.
 
-Contents: [Installation](#installation) · [Quick start](#quick-start) · [Data folder](#data-folder) ·
+![The new interface: Fitting page](docs/screenshots/fitting.png)
+
+Contents: [New interface](#new-interface-preview) · [Installation](#installation) · [Quick start](#quick-start) · [Data folder](#data-folder) ·
 [Binning](#binning) · [Fitting](#fitting) · [Centroid plot](#centroid-plot) · [Moments](#extract-moments) ·
 [Tests](#tests-and-development) · [Contact](#contact)
 
@@ -59,6 +61,33 @@ On Windows, run these in the **Anaconda Prompt** (Start menu), not PowerShell: P
 The window is laid out for a 1080p screen. On larger screens the figures can be made bigger in the tab files.
 
 ---
+
+## New interface (preview)
+
+Version 4 brings a new interface built with PySide6 (Qt). It covers the same four steps, with the same analysis code
+underneath, and runs alongside the original window until it has been tested on real beam time:
+
+```
+python -m cris_gui        # or: python main_qt.py
+```
+
+- **Sidebar** with Binning, Fitting, Centroids and Moments, and a light or dark theme (remembered between sessions).
+- **Binning**: settings and the scan queue on the left, the spectrum (or spectrum with time of flight) on the right.
+  "Send to Fitting" opens the binned spectrum in the Fitting page directly, without exporting a CSV first.
+- **Fitting**: the plot with residuals, the fitted values with uncertainties, and a Notes panel for warnings, Auto
+  start candidates and comparisons. Each parameter has a slider, a number box and a "fixed" tick box. Fit, Auto
+  start, Compare line shapes, Fit several scans and Find spin all run in the background, with a progress line at
+  the top of the window.
+- **Centroids**: weighted mean, scan-to-scan spread and a table next to the plot.
+- **Moments**: the reference and the fitted scan side by side, the four moments, and the plot across isotopes.
+
+Everything is saved to the same files as before, so the two interfaces can be used on the same data folder.
+
+| Dark theme | Centroids |
+|---|---|
+| ![Fitting in the dark theme](docs/screenshots/fitting-dark.png) | ![Centroids](docs/screenshots/centroids.png) |
+
+The screenshots use a simulated In-115-like spectrum and made-up saved fits.
 
 ## Quick start
 
